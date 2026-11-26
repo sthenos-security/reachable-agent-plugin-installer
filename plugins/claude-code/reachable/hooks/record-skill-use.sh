@@ -9,13 +9,60 @@
 # Measurement only (rule 64): no transition reads it. Never blocks, never prints.
 set -uo pipefail
 
+HOOK_NAME=record-skill-use.sh
 REACHABLE_HOME_DIR="${REACHABLE_HOME:-$HOME/.reachable}"
 LOG_DIR="${REACHABLE_STATE_DIR:-$REACHABLE_HOME_DIR}"
-mkdir -p "$LOG_DIR" 2>/dev/null || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
+# Unified design §16i I3: before Reachable is installed (no venv) no hook writes anything, anywhere.
+[ -d "$REACHABLE_HOME_DIR/venv" ] || exit 0
+INPUT="$(cat 2>/dev/null || true)"
 
-REACHABLE_HOOK_INPUT="$(cat 2>/dev/null || true)" \
-REACHABLE_HOOK_ADHERENCE="$LOG_DIR/adherence.jsonl" python3 - <<'PY' 2>/dev/null || true
+# Rule 56: a non-blocking hook that fails records `hook_degraded` (the error's type and message)
+# through the runtime and still exits 0; if even that fails, one line on stderr. Only after
+# install: the runtime it records through lives in the venv (§16i I3).
+_degraded() {  # reason
+  local py="$REACHABLE_HOME_DIR/venv/bin/python"
+  if [ -x "$py" ] && REACHABLE_HOOK_INPUT="$INPUT" "$py" -I -c '
+import json, os, sys
+from pathlib import Path
+from reach_agent.decisions import record_decision
+try:
+    p = json.loads(os.environ.get("REACHABLE_HOOK_INPUT") or "{}")
+except ValueError:
+    p = {}
+p = p if isinstance(p, dict) else {}
+roots = p.get("workspace_roots") if isinstance(p.get("workspace_roots"), list) else []
+ws = str((roots[0] if roots else None) or p.get("cwd") or os.getcwd())
+ok = record_decision(Path(ws), gate="hook_transport", outcome="hook_degraded", reason=sys.argv[1])
+sys.exit(0 if ok else 1)
+' "${1:0:400}" >/dev/null 2>&1; then
+    return 0
+  fi
+  printf "Reachable: %s failed and could not record it: %s\n" "$HOOK_NAME" "${1:0:400}" >&2
+}
+
+if ! err="$(mkdir -p "$LOG_DIR" 2>&1)"; then
+  _degraded "$HOOK_NAME: mkdir $LOG_DIR: $err"
+  exit 0
+fi
+# Unified design §16h H3 (rev 5.8): in a folder setup never registered this hook does nothing.
+# Exit 3 from the check = not set up; any other failure (an unreadable registry) is recorded and the
+# hook goes on: "could not tell" never reads as "not set up".
+if [ -x "$REACHABLE_HOME_DIR/venv/bin/python" ]; then
+  set_up_rc=0
+  set_up_err="$(printf '%s' "$INPUT" | "$REACHABLE_HOME_DIR/venv/bin/python" -I -c 'import sys; from reach_agent.app_setting import set_up_for_hook_payload; sys.exit(0 if set_up_for_hook_payload(sys.stdin.read()) else 3)' 2>&1 >/dev/null)" || set_up_rc=$?
+  if [ "$set_up_rc" -eq 3 ]; then
+    exit 0
+  elif [ "$set_up_rc" -ne 0 ]; then
+    _degraded "$HOOK_NAME: set-up check exited $set_up_rc: ${set_up_err##*$'\n'}"
+  fi
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  _degraded "$HOOK_NAME: python3 not found; skill use not recorded"
+  exit 0
+fi
+
+read -r -d '' RECORD_PY <<'PY'
 import json, os, re, time
 
 try:
@@ -50,7 +97,7 @@ elif tool in ("Write", "Edit", "MultiEdit"):
         seen = any(
             '"event":"code_written"' in line and json.dumps(session) in line for line in tail.splitlines()
         )
-    except OSError:
+    except FileNotFoundError:  # nothing recorded yet; any other read error is raised and recorded
         seen = False
     if not seen:
         rec = {"event": "code_written"}
@@ -66,4 +113,10 @@ with open(path, "a", encoding="utf-8") as fh:
     for r in recs:
         fh.write(json.dumps({**r, **common}, separators=(",", ":")) + "\n")
 PY
+# The record's failure is kept (its last stderr line: the exception's type and message).
+if ! err="$(REACHABLE_HOOK_INPUT="$INPUT" REACHABLE_HOOK_ADHERENCE="$LOG_DIR/adherence.jsonl" \
+            python3 -I -c "$RECORD_PY" 2>&1 >/dev/null)"; then
+  nl=$'\n'
+  _degraded "$HOOK_NAME: ${err##*"$nl"}"
+fi
 exit 0

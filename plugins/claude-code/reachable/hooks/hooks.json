@@ -21,7 +21,7 @@
             "type": "command"
           }
         ],
-        "matcher": "Write|Edit|MultiEdit|Bash"
+        "matcher": "Write|Edit|MultiEdit|Bash|Read|Grep|Glob"
       },
       {
         "hooks": [
@@ -71,7 +71,7 @@
         "hooks": [
           {
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/reachable-hook\" pre_submit_prompt",
-            "timeout": 5,
+            "timeout": 125,
             "type": "command"
           }
         ]

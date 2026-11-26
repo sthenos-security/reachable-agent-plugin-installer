@@ -21,7 +21,10 @@ rm -rf "$target"
 mkdir -p "$(dirname "$target")"
 cp -R "$package_root" "$target"
 if [ ! -x "$target/scripts/setup.sh" ]; then
-  chmod +x "$target/scripts/"*.sh 2>/dev/null || true
+  if ! chmod +x "$target/scripts/"*.sh; then
+    echo "reachable plugin installer could not make its scripts executable in $target/scripts; nothing will run from there. Fix the folder's permissions and run this again." >&2
+    exit 1
+  fi
 fi
 if [ -x "$target/scripts/verify-content.sh" ]; then
   sh "$target/scripts/verify-content.sh" "$target"

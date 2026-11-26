@@ -18,7 +18,7 @@ Full stack (highest wins for its scope):
 
 1. Explicit user request
 2. Remedi ate directive (this file) for named finding/scope
-3. Synthesizer `reachable-security` under `.reachable/ai-rules/`
+3. Synthesizer `reachable-security` in the folder Reachable's ai-rules line names
 4. `reachable-best-practice`
 
 ## What the directive looks like

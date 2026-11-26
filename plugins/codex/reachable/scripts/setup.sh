@@ -1,5 +1,9 @@
 #!/usr/bin/env sh
 set -eu
+if [ -n "${CLAUDE_CODE_CHILD_SESSION:-}" ]; then
+  echo "Your agent can't run Reachable's setup. Type \`reachable: setup\` yourself."
+  exit 2
+fi
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 package_root="$(dirname "$script_dir")"
 workspace="${REACHABLE_WORKSPACE:-$(pwd)}"
@@ -11,11 +15,15 @@ workspace="${REACHABLE_WORKSPACE:-$(pwd)}"
 # `--consent yes` (unified design Part A §6.1): the user answered "y" to the
 # warning this script prints when it is absent. Nothing is installed or changed
 # without it.
+# `--background` (§16d D28): the chat's run after the user's "y" returns at once; the install
+# runs in its own process. `--stop`: stop a setup that is running.
 replace_apps_inside=""
 named_workspace=""
 consent=""
+background=""
+stop_setup=""
 reachable_setup_usage() {
-  echo "usage: setup.sh [--workspace <existing folder> [--replace-apps-inside]] [--consent yes]" >&2
+  echo "usage: setup.sh [--workspace <existing folder> [--replace-apps-inside]] [--consent yes [--background]] | --stop" >&2
   exit 2
 }
 while [ "$#" -gt 0 ]; do
@@ -36,15 +44,201 @@ while [ "$#" -gt 0 ]; do
       consent=yes
       shift 2
       ;;
+    --background)
+      if [ -n "$background" ]; then reachable_setup_usage; fi
+      background=1
+      shift
+      ;;
+    --stop)
+      if [ -n "$stop_setup" ]; then reachable_setup_usage; fi
+      stop_setup=1
+      shift
+      ;;
     *)
       reachable_setup_usage
       ;;
   esac
 done
+if [ -n "$background" ] && [ "$consent" != "yes" ]; then reachable_setup_usage; fi
+if [ -n "$stop_setup" ] && { [ -n "$named_workspace" ] || [ -n "$consent" ] || [ -n "$background" ]; }; then reachable_setup_usage; fi
+# §16d D28: setup runs in its own process; this folder says whether it still runs.
+reachable_setup_state="${REACHABLE_HOME:-$HOME/.reachable}/setup-running"
+reachable_setup_started="$(cat "$reachable_setup_state/started" 2>/dev/null || true)"
+reachable_setup_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  # The pid may belong to another process after a restart: its command names the folder.
+  if [ -r "/proc/$1/cmdline" ]; then
+    tr '\000' ' ' < "/proc/$1/cmdline" | grep -qF "$reachable_setup_state"
+    return
+  fi
+  if command -v ps >/dev/null 2>&1; then
+    ps -ww -p "$1" -o command= 2>/dev/null | grep -qF "$reachable_setup_state"
+    return
+  fi
+  return 0
+}
+# D28 (2026-11-23): the ending is that app's answer. A command in another app gets its own answer
+# and leaves the ending for the app that was set up.
+reachable_setup_for_here() {
+  reachable_setup_ws="$(cat "$reachable_setup_state/workspace" 2>/dev/null || true)"
+  [ -n "$reachable_setup_ws" ] || return 0   # a setup started before this file existed
+  [ "$reachable_setup_ws" = "$(cd "${REACHABLE_WORKSPACE:-$(pwd)}" 2>/dev/null && pwd -P)" ]
+}
+reachable_setup_phase() {
+  if [ ! -d "$reachable_setup_state" ]; then echo none; return; fi
+  if [ -f "$reachable_setup_state/exit" ]; then echo done; return; fi
+  reachable_setup_pid="$(cat "$reachable_setup_state/pid" 2>/dev/null || true)"
+  if [ -n "$reachable_setup_pid" ]; then
+    if reachable_setup_alive "$reachable_setup_pid"; then echo running
+    elif [ -f "$reachable_setup_state/exit" ]; then echo done
+    else echo interrupted
+    fi
+    return
+  fi
+  reachable_setup_started_at="$(cat "$reachable_setup_state/started_at" 2>/dev/null || true)"
+  case "$reachable_setup_started_at" in ''|*[!0-9]*) reachable_setup_started_at=0 ;; esac
+  if [ $(( $(date +%s) - reachable_setup_started_at )) -lt 60 ]; then echo running; else echo interrupted; fi
+}
+reachable_setup_step() {
+  # §16g G1: the installer's current step, read from what it printed (its "▶ " step lines),
+  # and how long setup has run. install.sh is not changed (principle 9).
+  # Doctor prints no "▶ " heading, only "Doctor started": the latest of the two is the step.
+  reachable_setup_now="$(grep -e '^▶ ' -e '^  Doctor started' "$reachable_setup_state/install.out" 2>/dev/null | tail -n 1 | sed 's/^▶ //' || true)"
+  [ -n "$reachable_setup_now" ] || return 0
+  if [ "$reachable_setup_now" = "  Doctor started" ]; then
+    reachable_setup_now="Installing the scanners and the vulnerability database (up to 10 min)"
+  fi
+  reachable_setup_t0="$(cat "$reachable_setup_state/started_at" 2>/dev/null || true)"
+  case "$reachable_setup_t0" in ''|*[!0-9]*) printf 'Step: %s.\n' "$reachable_setup_now"; return 0 ;; esac
+  printf 'Step: %s, %s min so far.\n' "$reachable_setup_now" "$(( ($(date +%s) - reachable_setup_t0) / 60 ))"
+  # §16g G2: when the installer's output has not changed for `setup_no_progress_seconds`, say so. Never
+  # "stuck", never advice.
+  reachable_setup_out_at="$(stat -c %Y "$reachable_setup_state/install.out" 2>/dev/null || stat -f %m "$reachable_setup_state/install.out" 2>/dev/null || true)"
+  case "$reachable_setup_out_at" in ''|*[!0-9]*) return 0 ;; esac
+  reachable_setup_idle=$(( $(date +%s) - reachable_setup_out_at ))
+  if [ "$reachable_setup_idle" -ge 300 ]; then
+    printf 'No progress for %s min.\n' "$(( reachable_setup_idle / 60 ))"
+  fi
+}
+reachable_setup_show_ending() {
+  reachable_setup_rc="$(cat "$reachable_setup_state/exit" 2>/dev/null || echo 1)"
+  if [ -s "$reachable_setup_state/ending.out" ] || [ -s "$reachable_setup_state/ending.err" ]; then
+    cat "$reachable_setup_state/ending.out" "$reachable_setup_state/ending.err" 2>/dev/null || true
+  elif [ "$reachable_setup_rc" != 0 ]; then
+    # §16g G3: the step that failed and the installer's last error line.
+    reachable_setup_failed_step="$(grep -e '^▶ ' "$reachable_setup_state/install.out" 2>/dev/null | tail -n 1 | sed 's/^▶ //' || true)"
+    reachable_setup_last_error="$(grep -v '^[[:space:]]*$' "$reachable_setup_state/install.err" 2>/dev/null | tail -n 1 | sed 's/^[[:space:]]*//' || true)"
+    if [ -n "$reachable_setup_failed_step" ] && [ -n "$reachable_setup_last_error" ]; then
+      printf 'Setup didn'"'"'t finish: %s failed: %s. Say `reachable: setup` to try again.
+' "$reachable_setup_failed_step" "$reachable_setup_last_error"
+    else
+      printf '%s\n' 'Setup didn'"'"'t finish. Say `reachable: setup` to try again.'
+    fi
+    echo ""
+    echo "Details:"
+    tail -n 20 "$reachable_setup_state/install.err" 2>/dev/null | sed 's/^/  /' || true
+    tail -n 20 "$reachable_setup_state/install.out" 2>/dev/null | sed 's/^/  /' || true
+  fi
+  rm -rf "$reachable_setup_state"
+}
+reachable_setup_child="${REACHABLE_SETUP_CHILD:-}"
+unset REACHABLE_SETUP_CHILD
+if [ -n "$stop_setup" ]; then
+  case "$(reachable_setup_phase)" in
+    running)
+      reachable_setup_pid="$(cat "$reachable_setup_state/pid" 2>/dev/null || true)"
+      if [ -n "$reachable_setup_pid" ]; then
+        python3 -I -c '
+import os
+import signal
+import subprocess
+import sys
+import time
+
+root = int(sys.argv[1])
+
+
+def parents():
+    rows = {}
+    if os.path.isdir("/proc"):
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % name) as handle:
+                    fields = handle.read().rsplit(")", 1)[1].split()
+            except OSError:
+                continue  # the process ended while being read
+            rows[int(name)] = int(fields[1])
+        return rows
+    listing = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, check=True)
+    for line in listing.stdout.splitlines():
+        pid, ppid = line.split()
+        rows[int(pid)] = int(ppid)
+    return rows
+
+
+def tree():
+    rows = parents()
+    found = [root]
+    for pid in found:
+        found.extend(child for child, parent in rows.items() if parent == pid and child not in found)
+    return found
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+targets = tree()
+try:
+    group = os.getpgid(root)
+except ProcessLookupError:
+    group = None
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    for pid in targets:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            continue  # already ended
+    if group is not None:
+        try:
+            os.killpg(group, sig)
+        except ProcessLookupError:
+            group = None
+    deadline = time.monotonic() + 10
+    while any(alive(pid) for pid in targets) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if not any(alive(pid) for pid in targets):
+        break
+' "$reachable_setup_pid"
+      fi
+      rm -rf "$reachable_setup_state"
+      printf '%s\n' 'Setup was stopped. Nothing was set up. Say `reachable: setup` to start again.' ;;
+    *) printf '%s\n' 'Setup isn'"'"'t running.' ;;
+  esac
+  exit 0
+fi
+if [ -z "$reachable_setup_child" ]; then
+  case "$(reachable_setup_phase)" in
+    running)
+      printf 'Please wait, still configuring Reachable (started %s).
+' "$reachable_setup_started"
+    reachable_setup_step
+      exit 0 ;;
+    done|interrupted) rm -rf "$reachable_setup_state" ;;
+  esac
+fi
 # Which folder (onboarding §3.1, C25). Without a folder named, setup uses the
 # folder the agent is open in -- except the home folder, a folder holding
 # several apps, or a folder inside a bigger project: then it asks, installs
-# nothing, and exits 3; the agent asks the user and runs setup again
+# nothing, and exits 0; the agent asks the user and runs setup again
 # with `--workspace <the chosen folder>`. No guessed app.
 if [ -z "$named_workspace" ] && [ -z "${REACHABLE_WORKSPACE:-}" ]; then
   reachable_is_app() {
@@ -56,6 +250,22 @@ if [ -z "$named_workspace" ] && [ -z "${REACHABLE_WORKSPACE:-}" ]; then
   }
   here="$(CDPATH= cd -- "$workspace" && pwd -P)"
   home_dir="$(CDPATH= cd -- "${HOME:-/}" 2>/dev/null && pwd -P || echo "${HOME:-/}")"
+  # Unified design §16a rule 12 [b286 #21]: inside a git work tree, "this folder
+  # or the whole project?" comes before "Which app?" (§6.2 rule 1 before §6.5 R1).
+  # In the other order a git subfolder holding one app was asked "Which app?"
+  # and the whole project was never offered.
+  project=""
+  if command -v git >/dev/null 2>&1; then
+    project="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || true)"
+  fi
+  if [ -n "$project" ]; then
+    project="$(CDPATH= cd -- "$project" && pwd -P)"
+  fi
+  if [ -n "$project" ] && [ "$project" != "$here" ] && [ "$project" != "$home_dir" ]; then
+    echo "This folder is part of a bigger project. Scan just $(basename "$here"), or the whole project $project? Most people pick the whole project."
+    echo "(For the agent: ask the user, then run this setup again with --workspace and the chosen folder.)"
+    exit 0
+  fi
   apps=""
   app_count=0
   for candidate in "$here"/*/; do
@@ -72,25 +282,17 @@ if [ -z "$named_workspace" ] && [ -z "${REACHABLE_WORKSPACE:-}" ]; then
   # project" whose problems were reported and never fixed.
   if [ "$here" = "$home_dir" ] || { [ "$app_count" -ge 1 ] && ! reachable_is_app "$here"; }; then
     if [ "$app_count" -eq 0 ]; then
-      echo "Which app should Reachable check? I found no app directly in $here."
+      echo "Which app should Reachable scan? I found no app directly in $here."
       echo "Open your agent in your app's folder, then run setup again."
     else
-      echo "Which app should Reachable check?$apps"
-      echo "(For the agent: ask the user to pick one, then run this setup again with --workspace and that folder.)"
+      echo "Which app should Reachable scan?$apps"
+      if [ -n "${REACHABLE_TYPED_COMMAND:-}" ]; then
+        echo "Type \`reachable: setup <folder>\` with the one you choose."
+      else
+        echo "(For the agent: ask the user to pick one, then run this setup again with --workspace and that folder.)"
+      fi
     fi
-    exit 3
-  fi
-  project=""
-  if command -v git >/dev/null 2>&1; then
-    project="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || true)"
-  fi
-  if [ -n "$project" ]; then
-    project="$(CDPATH= cd -- "$project" && pwd -P)"
-  fi
-  if [ -n "$project" ] && [ "$project" != "$here" ] && [ "$project" != "$home_dir" ]; then
-    echo "This folder is part of a bigger project. Check just $(basename "$here"), or the whole project $project? Most people pick the whole project."
-    echo "(For the agent: ask the user, then run this setup again with --workspace and the chosen folder.)"
-    exit 3
+    exit 0
   fi
 fi
 # Unified design Part A §6.1 (Al, 2026-11-13): automatic remediation is on by
@@ -98,6 +300,40 @@ fi
 # folder and branch, and asked. Branching is the user's business: Reachable reads
 # the branch and writes nothing to git. Without `--consent yes` this exits
 # having changed nothing; the agent asks and reruns only on "y".
+# §16i I5: consent belongs to Reachable on this computer, not to one build. An app the install
+# record lists (its registry.db row) was consented to: setup goes ahead and asks nothing.
+reachable_registry="${REACHABLE_HOME:-$HOME/.reachable}/registry.db"
+if [ "$consent" != "yes" ] && [ -f "$reachable_registry" ] && command -v python3 >/dev/null 2>&1; then
+  if REACHABLE_REGISTRY="$reachable_registry" REACHABLE_WORKSPACE="$workspace" python3 -I -c '
+import os, sqlite3, sys
+from pathlib import Path
+con = sqlite3.connect("file:" + os.environ["REACHABLE_REGISTRY"] + "?mode=ro", uri=True, timeout=5)
+row = con.execute("SELECT 1 FROM repos WHERE repo_path=?", (str(Path(os.environ["REACHABLE_WORKSPACE"]).resolve()),)).fetchone()
+sys.exit(0 if row else 1)
+'; then
+    consent=yes
+    background=1
+    reachable_registered=1
+  fi
+fi
+# §16i I7 (Al, 2026-11-22): "if I install and I have an already working install + vibe daemon +
+# pipeline, it should just return saying this version is already installed." The build this
+# plugin belongs to (the local build's stamp, else the plugin's own version) against the
+# runtime's installed build. Same and healthy: nothing is stopped or reinstalled.
+reachable_wanted="1.0.0b289"
+if [ -f "$package_root/.reachable-runtime-build" ]; then
+  reachable_wanted="$(tr -d '[:space:]' < "$package_root/.reachable-runtime-build")"
+fi
+reachable_venv="${REACHABLE_HOME:-$HOME/.reachable}/venv"
+reachable_have="$(ls -d "$reachable_venv"/lib/python3*/site-packages/reachable-*.dist-info 2>/dev/null | head -n 1 | sed -E 's#.*/reachable-(.*)[.]dist-info$#\1#')"
+reachable_same_build=""
+if [ -n "$reachable_have" ] && [ "$reachable_have" = "$reachable_wanted" ] && [ -z "${REACHABLE_FORCE_RUNTIME_INSTALL:-}" ]     && "$reachable_venv/bin/reachctl" --version >/dev/null 2>&1; then
+  reachable_same_build=1
+  if [ -n "${reachable_registered:-}" ]; then
+    echo "Reachable build $reachable_have is already installed and set up for $workspace."
+    exit 0
+  fi
+fi
 if [ "$consent" != "yes" ]; then
   if command -v git >/dev/null 2>&1 && git -C "$workspace" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     reachable_branch="$(git -C "$workspace" symbolic-ref --short -q HEAD 2>/dev/null || true)"
@@ -108,9 +344,14 @@ if [ "$consent" != "yes" ]; then
   else
     reachable_where="$workspace. This folder has no version history"
   fi
-  echo "Reachable will scan this app and automatically make security changes to your code in $reachable_where. If you want the changes on a separate branch, exit now and create one first. Proceed? [y/N]"
-  echo "(For the agent: ask the user exactly this and wait. Only if they answer y, run this setup again with the same arguments plus --consent yes. Any other answer: say \"OK, nothing changed. Run /reachable:setup again when you're ready.\" and stop. Nothing was installed or changed.)"
-  exit 4
+  if [ -n "${REACHABLE_TYPED_COMMAND:-}" ]; then
+    echo "Reachable will scan this app and automatically make security changes to your code in $reachable_where. If you want the changes on a separate branch, exit now and create one first. After you go ahead, setup takes about 5 to 15 minutes; please wait until it says it is done."
+    echo "To go ahead, type \`reachable: continue\`. To stop, type \`reachable: exit\`."
+    exit 0
+  fi
+  echo "Reachable will scan this app and automatically make security changes to your code in $reachable_where. If you want the changes on a separate branch, exit now and create one first. After you answer y, setup takes about 5 to 15 minutes; please wait until it says it is done. Proceed? [y/N]"
+  echo "(For the agent: ask the user exactly this and wait. Only if they answer y, run this setup again with the same arguments plus --consent yes --background. Any other answer: say \"OK, nothing changed. Run /reachable:setup again when you're ready.\" and stop. Nothing was installed or changed.)"
+  exit 0
 fi
 # Onboarding §5 rule 4: an app set up on its own inside this folder -- asking
 # which to keep, before anything is installed or wired (audit 2026-11-04: not
@@ -121,24 +362,27 @@ reachable_runtime="${REACHABLE_HOME:-$HOME/.reachable}/venv/bin/reachctl"
 # have no `vibe apps-inside`; asking them stopped every upgrade (b271
 # post-release run 42127585908). Such a runtime is upgraded below, and the
 # question is asked on the next setup, by the runtime that can answer it.
-if [ -x "$reachable_runtime" ] && ! "$reachable_runtime" vibe apps-inside --help >/dev/null 2>&1; then
-  echo "Reachable on this machine is older than this plugin: it can't list the apps it already checks inside $workspace. Setup upgrades it now. If an app inside this folder was set up on its own, run setup again afterwards to choose which to keep."
+if [ -n "$reachable_setup_child" ]; then
+  # §16d D28: the setup process. The questions were asked and answered before it started.
+  :
+elif [ -x "$reachable_runtime" ] && ! "$reachable_runtime" vibe apps-inside --help >/dev/null 2>&1; then
+  echo "Reachable on this machine is older than this plugin: it can't list the apps it already scans inside $workspace. Setup upgrades it now. If an app inside this folder was set up on its own, run setup again afterwards to choose which to keep."
 elif [ -x "$reachable_runtime" ]; then
   if ! apps_inside="$("$reachable_runtime" vibe apps-inside --workspace "$workspace")"; then
-    echo "Setup didn't finish: it couldn't read which apps Reachable already checks inside $workspace. Run \`/reachable:setup\` to try again, or say \"something's wrong\"." >&2
+    echo "Setup didn't finish: it couldn't read which apps Reachable already scans inside $workspace. Run \`/reachable:setup\` to try again, or say \"something's wrong\"." >&2
     exit 1
   fi
   if [ -n "$apps_inside" ] && [ -z "$replace_apps_inside" ]; then
-    echo "Reachable already checks these apps on their own, inside $workspace:"
+    echo "Reachable already scans these apps on their own, inside $workspace:"
     printf '%s\n' "$apps_inside" | sed 's/^/  - /'
-    echo "Check the whole project $workspace instead (they become part of it), or keep them as they are?"
+    echo "Scan the whole project $workspace instead (they become part of it), or keep them as they are?"
     echo "(For the agent: ask the user. Whole project: run this setup again with --workspace and that folder, then --replace-apps-inside. Keep them: stop here; nothing was changed.)"
-    exit 3
+    exit 0
   fi
   if [ -n "$apps_inside" ]; then
     printf '%s\n' "$apps_inside" | while IFS= read -r inner; do
       "$reachable_runtime" vibe uninstall --workspace "$inner" >/dev/null
-      echo "Reachable now checks $inner as part of $workspace."
+      echo "Reachable now scans $inner as part of $workspace."
     done
   fi
   # Unified design Part A §6.5 R4: the user said yes to switching from a
@@ -157,15 +401,117 @@ elif [ -x "$reachable_runtime" ]; then
       set -f
       for outer in $provisional_around; do
         if ! "$reachable_runtime" vibe uninstall --workspace "$outer" >/dev/null; then
-          echo "Setup didn't finish: it couldn't stop checking $outer. Run \`/reachable:setup\` to try again, or say \"something's wrong\"." >&2
+          echo "Setup didn't finish: it couldn't stop scanning $outer. Run \`/reachable:setup\` to try again, or say \"something's wrong\"." >&2
           exit 1
         fi
-        echo "Reachable now checks $workspace instead of $outer."
+        echo "Reachable now scans $workspace instead of $outer."
       done
       set +f
       IFS="$reachable_old_ifs"
     fi
   fi
+fi
+if [ -z "$reachable_setup_child" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' 'Setup didn'"'"'t finish: python3 isn'"'"'t installed. Install python3, then say `reachable: setup` to try again.' >&2
+    exit 1
+  fi
+  # D28 (3): setup said again while it runs never starts a second install. The phase check above
+  # and this claim are two steps, so two setups started together both pass the check; the claim
+  # is one atomic mkdir, and the one that loses it answers "still configuring" instead of
+  # deleting the winner's state (b288 matrix run 45733373108: the first setup exited 1).
+  mkdir -p "$(dirname -- "$reachable_setup_state")"
+  if ! mkdir "$reachable_setup_state" 2>/dev/null; then
+    reachable_setup_started="$(cat "$reachable_setup_state/started" 2>/dev/null || date +%H:%M)"
+    reachable_setup_started="${reachable_setup_started#0}"
+    printf 'Please wait, still configuring Reachable (started %s).
+' "$reachable_setup_started"
+    reachable_setup_step
+    exit 0
+  fi
+  reachable_setup_started="$(date +%H:%M)"
+  reachable_setup_started="${reachable_setup_started#0}"
+  printf '%s\n' "$reachable_setup_started" > "$reachable_setup_state/started"
+  date +%s > "$reachable_setup_state/started_at"
+  (cd "$workspace" && pwd -P) > "$reachable_setup_state/workspace"
+  set -- --workspace "$workspace" --consent yes
+  if [ -n "$replace_apps_inside" ]; then set -- "$@" --replace-apps-inside; fi
+  if ! REACHABLE_SETUP_CHILD="$reachable_setup_state" python3 -I -c '
+import os
+import subprocess
+import sys
+import time
+
+state, command = sys.argv[1], sys.argv[2:]
+pid_file = os.path.join(state, "pid")
+
+
+def write(name, text):
+    tmp = os.path.join(state, name + ".tmp")
+    with open(tmp, "w") as handle:
+        handle.write(text)
+    os.replace(tmp, os.path.join(state, name))
+
+
+first = os.fork()
+if first:
+    os.waitpid(first, 0)
+    deadline = time.monotonic() + 30
+    while not os.path.exists(pid_file):
+        if time.monotonic() > deadline:
+            sys.exit(1)
+        time.sleep(0.05)
+    sys.exit(0)
+os.setsid()
+if os.fork():
+    os._exit(0)
+null = os.open(os.devnull, os.O_RDWR)
+out = os.open(os.path.join(state, "install.out"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+err = os.open(os.path.join(state, "install.err"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.dup2(null, 0)
+os.dup2(out, 1)
+os.dup2(err, 2)
+for fd in (null, out, err):
+    os.close(fd)
+write("pid", str(os.getpid()))
+rc = subprocess.call(command, stdin=0, stdout=1, stderr=2)
+try:
+    write("exit", str(rc if rc >= 0 else 128 - rc))
+except FileNotFoundError:
+    # Stopped (`setup.sh --stop` removed the folder): nothing is left to report to.
+    print("setup ended after it was stopped", file=sys.stderr)
+' \
+      "$reachable_setup_state" sh "$script_dir/$(basename -- "$0")" "$@" </dev/null >/dev/null 2>&1; then
+    rm -rf "$reachable_setup_state"
+    echo "Setup didn't finish: Reachable couldn't start the install. Say \`reachable: setup\` to try again." >&2
+    exit 1
+  fi
+  if [ -n "$background" ]; then
+    printf '%s\n' 'Please wait while Reachable is being installed. The first install takes about 5 to 15 minutes. You can keep working; type `reachable: status` to check.'
+    exit 0
+  fi
+  while :; do
+    case "$(reachable_setup_phase)" in
+      done) break ;;
+      running) sleep 1 ;;
+      none)
+        printf '%s\n' 'Setup was stopped. Nothing was set up. Say `reachable: setup` to start again.' >&2
+        exit 1 ;;
+      *)
+        rm -rf "$reachable_setup_state"
+        printf '%s\n' 'Setup was interrupted. Say `reachable: setup` to finish.' >&2
+        exit 1 ;;
+    esac
+  done
+  for reachable_setup_file in install.out ending.out; do
+    if [ -f "$reachable_setup_state/$reachable_setup_file" ]; then cat "$reachable_setup_state/$reachable_setup_file"; fi
+  done
+  for reachable_setup_file in install.err ending.err; do
+    if [ -f "$reachable_setup_state/$reachable_setup_file" ]; then cat "$reachable_setup_state/$reachable_setup_file" >&2; fi
+  done
+  reachable_setup_rc="$(cat "$reachable_setup_state/exit")"
+  rm -rf "$reachable_setup_state"
+  exit "$reachable_setup_rc"
 fi
 # The IMMUTABLE per-version asset, never the mutable front door.
 #
@@ -176,16 +522,27 @@ fi
 # lazily through marketplaces. The versioned release asset never changes, so
 # the pin always matches.
 #
-# This does NOT freeze the runtime. install.sh is run with --update and no
-# --version, so it resolves "latest" from the signed release manifest and
-# installs the newest wheel. The installer stays at this plugin's version; the
-# product does not. Updating the plugin is only needed to get a newer INSTALLER.
-installer_url="${REACHABLE_INSTALLER_URL:-https://github.com/sthenos-security/reach-dist/releases/download/v1.0.0b285/install.sh}"
+# §16i I7 (2026-11-22): the runtime follows the plugin. install.sh runs with --update and this
+# plugin's --version, so updating the plugin and then typing `reachable: setup` is the upgrade.
+installer_url="${REACHABLE_INSTALLER_URL:-https://github.com/sthenos-security/reach-dist/releases/download/v1.0.0b289/install.sh}"
 release_manifest_url="${REACHABLE_RELEASE_MANIFEST_URL:-https://sthenosec.com/download/manifest.json}"
-installer_sha384="2824a57cd6800657022a018ded1607fcf75e022693fbaa8c04d618bb076f5e8cf9ae9517f043c4873dc809dbe9331fe4"
+installer_sha384="3dceb9724769e26a802773b09205283d2dd1941a921f52db69c3e8abb2e13394d3c878b6f3ef7ad281b308a528f342ac"
 verify_plugin_installer="${REACHABLE_VERIFY_PLUGIN_INSTALLER:-1}"
-release_selector="${REACHABLE_RELEASE_SELECTOR:-latest}"
+# §16i I7: setup installs the release this plugin belongs to, never a newer one, so the plugin and
+# the runtime are always one build (a newer runtime under an older plugin gives no verdict).
+release_selector="${REACHABLE_RELEASE_SELECTOR:-1.0.0b289}"
 local_wheel="${REACHABLE_LOCAL_WHEEL:-}"
+# A local build's package names its own wheel and installer (scripts/build-local-plugin-install.sh).
+# They win over the shell: a terminal that sourced an older build's env.sh pointed setup at a
+# deleted wheel (Al, 2026-11-22 21:11).
+if [ -f "$package_root/.reachable-local-wheel" ]; then
+  local_wheel="$(head -n 1 "$package_root/.reachable-local-wheel")"
+  installer_url="$(head -n 1 "$package_root/.reachable-local-installer")"
+  # The build writes these $HOME-relative (literal `$HOME/...`) so it can be copied to another
+  # user's home (INSTALLER-PLUGIN-TEST-PLAN.md §17); expand them here.
+  case "$local_wheel" in '$HOME'/*) local_wheel="$HOME${local_wheel#'$HOME'}" ;; esac
+  case "$installer_url" in 'file://$HOME'/*) installer_url="file://$HOME${installer_url#'file://$HOME'}" ;; esac
+fi
 release_channel="${REACHABLE_RELEASE_CHANNEL:-public}"
 candidate_dist_base_url="${REACHABLE_CANDIDATE_DIST_BASE_URL:-}"
 bootstrap_install_args="--skip-install"
@@ -314,13 +671,39 @@ if [ -z "$installer_sha384" ]; then
   exit 1
 fi
 installer_actual=""
+installer_digest_tool=""
+installer_digest_out=""
+# Each tool's output is captured before it is parsed: a tool that is present but fails (a
+# FIPS-mode openssl refusing, a read error) is named with its error, never reported as missing.
 if command -v openssl >/dev/null 2>&1; then
   # Preferred: on a FIPS host this runs in the validated module.
-  installer_actual="$(openssl dgst -sha384 "$tmp" 2>/dev/null | awk '{print $NF}')"
+  installer_digest_tool="openssl dgst -sha384"
+  if ! installer_digest_out="$(openssl dgst -sha384 "$tmp" 2>&1)"; then
+    echo "REACHABLE cannot verify the installer: $installer_digest_tool failed: $installer_digest_out" >&2
+    exit 1
+  fi
+  installer_actual="$(printf '%s
+' "$installer_digest_out" | awk '{print $NF}')"
 elif command -v sha384sum >/dev/null 2>&1; then
-  installer_actual="$(sha384sum "$tmp" | awk '{print $1}')"
+  installer_digest_tool="sha384sum"
+  if ! installer_digest_out="$(sha384sum "$tmp" 2>&1)"; then
+    echo "REACHABLE cannot verify the installer: $installer_digest_tool failed: $installer_digest_out" >&2
+    exit 1
+  fi
+  installer_actual="$(printf '%s
+' "$installer_digest_out" | awk '{print $1}')"
 elif command -v shasum >/dev/null 2>&1; then
-  installer_actual="$(shasum -a 384 "$tmp" | awk '{print $1}')"
+  installer_digest_tool="shasum -a 384"
+  if ! installer_digest_out="$(shasum -a 384 "$tmp" 2>&1)"; then
+    echo "REACHABLE cannot verify the installer: $installer_digest_tool failed: $installer_digest_out" >&2
+    exit 1
+  fi
+  installer_actual="$(printf '%s
+' "$installer_digest_out" | awk '{print $1}')"
+fi
+if [ -n "$installer_digest_tool" ] && [ -z "$installer_actual" ]; then
+  echo "REACHABLE cannot verify the installer: $installer_digest_tool printed no digest." >&2
+  exit 1
 fi
 if [ -z "$installer_actual" ]; then
   echo "REACHABLE cannot verify the installer: no SHA-384 tool was found." >&2
@@ -356,15 +739,62 @@ if [ "$installer_actual" != "$installer_sha384" ]; then
   echo "Setup stops here either way. It will not run an installer it cannot verify." >&2
   exit 1
 fi
+# §16i I7 (Al, 2026-11-22): "when you install, the vibe daemon and any scanner pipeline should not
+# be running -- this should never happen." Before the installer runs, every Reachable process of
+# this user stops: the daemon (one survived rm -rf ~/.reachable, ran old code and recreated it),
+# scans, fix runs and workers -- anything run from the venv or as reach_agent / reachable /
+# reachctl. Not stopped: this setup and its parents, and the agent's MCP connection (the host
+# owns it). Setup starts the new daemon.
+reachable_running() {
+  # Never this setup or any process above it (the hook, the background launcher, the agent).
+  ps -axo pid=,ppid=,uid=,command= | awk -v me="$$" -v uid="$(id -u)" '
+    { ppid[$1] = $2; line[$1] = $0; owner[$1] = $3 }
+    END {
+      p = me
+      while (p != "" && p != 0 && !(p in above)) { above[p] = 1; p = ppid[p] }
+      for (pid in line) {
+        if (owner[pid] != uid || (pid in above)) continue
+        # Match the program and its module, never a mention: a `tail` or editor that names
+        # ~/.reachable must survive (a watcher was killed for naming /.reachable/venv/).
+        split(line[pid], f, " ")
+        prog = f[4]
+        if (index(line[pid], "mcp")) continue
+        base = prog
+        n = split(prog, parts, "/")
+        if (n > 0) base = parts[n]
+        if (index(prog, "/.reachable/venv/bin/") || base == "reachctl") { print pid; continue }
+        if (substr(base, 1, 6) == "python" || substr(base, 1, 6) == "Python") {
+          if (f[5] == "-m" && (f[6] == "reachable" || f[6] == "reach_agent" || index(f[6], "reachable.") == 1 || index(f[6], "reach_agent.") == 1)) print pid
+        }
+      }
+    }'
+}
+reachable_pids=""
+[ -n "$reachable_same_build" ] || reachable_pids="$(reachable_running)"
+if [ -n "$reachable_pids" ]; then
+  echo "Stopping Reachable before installing ($(echo $reachable_pids | wc -w | tr -d ' ') processes)."
+  kill $reachable_pids 2>/dev/null || true
+  reachable_waited=0
+  while [ "$reachable_waited" -lt 10 ] && [ -n "$(reachable_running)" ]; do
+    sleep 1
+    reachable_waited=$((reachable_waited + 1))
+  done
+  reachable_left="$(reachable_running)"
+  if [ -n "$reachable_left" ]; then
+    kill -9 $reachable_left
+  fi
+fi
 export REACHABLE_INSTALLER_AGENT_SETUP="${REACHABLE_INSTALLER_AGENT_SETUP:-1}"
 export REACHABLE_INSTALLER_SUMMARY="${REACHABLE_INSTALLER_SUMMARY:-compact}"
 export REACHABLE_INSTALL_PROGRESS_INTERVAL="${REACHABLE_INSTALL_PROGRESS_INTERVAL:-60}"
-if [ -n "$local_wheel" ]; then
+if [ -n "$reachable_same_build" ]; then
+  echo "Reachable build $reachable_have is already installed; connecting $workspace."
+elif [ -n "$local_wheel" ]; then
   if [ "$release_channel" != "public" ]; then
     echo "REACHABLE_LOCAL_WHEEL cannot be combined with candidate setup." >&2
     exit 1
   fi
-  if [ "$release_selector" != "latest" ]; then
+  if [ -n "${REACHABLE_RELEASE_SELECTOR:-}" ]; then
     echo "REACHABLE_LOCAL_WHEEL cannot be combined with REACHABLE_RELEASE_SELECTOR=$release_selector" >&2
     exit 1
   fi
@@ -382,6 +812,9 @@ else
     bash "$tmp" --update --vibe --agent codex --repo "$workspace" --no-baseline
   fi
 fi
+if [ -n "$reachable_setup_child" ]; then
+  exec >"$reachable_setup_child/ending.out" 2>"$reachable_setup_child/ending.err"
+fi
 bootstrap_bin="${REACHABLE_BOOTSTRAP_BIN:-}"
 if [ -n "$bootstrap_bin" ]; then
   if ! "$bootstrap_bin" --help >/dev/null 2>&1; then
@@ -394,7 +827,7 @@ elif [ -z "${REACHABLE_REACHCTL_BIN:-}" ] && [ -x "$reachable_home/venv/bin/reac
   fi
 fi
 if [ -n "$bootstrap_bin" ]; then
-  exec "$bootstrap_bin" setup --agent codex --workspace "$workspace" --installer-url "$installer_url" --release "$release_selector" $bootstrap_install_args --consent automatic
+  exec "$bootstrap_bin" setup --agent codex --workspace "$workspace" --installer-url "$installer_url" --release "$release_selector" $bootstrap_install_args --package-version 1.0.0b289 --consent automatic
 fi
 # The normal path uses reachable-plugin-bootstrap, which install.sh provides.
 # No fallback: a missing bootstrap is a failed install, not an opportunity to

@@ -10,6 +10,22 @@ elif [ -x "$reachable_home/venv/bin/reachctl" ]; then
 elif command -v reachctl >/dev/null 2>&1; then
     reachctl_bin="$(command -v reachctl)"
 fi
+if [ "$event" = "pre_submit_prompt" ]; then
+    payload="$(cat)"
+    scripts_dir="$(cd "$(dirname "$0")/../scripts" && pwd)"
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf '%s\n' '{"systemMessage":"Reachable needs python3 to read reachable: commands, and none was found."}'
+        exit 0
+    fi
+    answer="$(printf '%s' "$payload" | python3 -I "$scripts_dir/prompt_command.py" codex 120)"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then printf '%s\n' "$answer"; exit 0; fi
+    if [ "$rc" -ne 3 ]; then
+        printf '%s\n' "{\"systemMessage\":\"Reachable could not read this message as a command (exit $rc).\"}"
+        exit 0
+    fi
+    exit 0
+fi
 if [ "$event" != "pre_tool_use" ]; then
     [ -n "$reachctl_bin" ] || exit 0
     exec "$reachctl_bin" hook-check --tool=codex --event="$event"
@@ -20,53 +36,33 @@ allow() {
     case "$payload" in *'"cursor_version"'*) printf '%s\n' '{"permission":"allow"}' ;; esac
     exit 0
 }
-allow_repair_script() {
-    # A repair script with no arguments passes, so Reachable can set up or
-    # repair its own runtime (cases 12a and 13).
-    for script in setup.sh doctor.sh status.sh help.sh; do
-        for form in "$plugin_root/scripts/$script" "bash $plugin_root/scripts/$script" "sh $plugin_root/scripts/$script"; do
-            case "$payload" in *"\"command\":\"$form\""*|*"\"command\": \"$form\""*) allow ;; esac
-        done
-    done
-}
-uninstall_with_own_arguments() {
-    # `reachable: uninstall` must work when the runtime is missing or broken:
-    # uninstall.sh then runs the stdlib steps (U9, uninstall_core.py). This
-    # package's uninstall.sh with exactly the arguments the uninstall skill
-    # passes (the cli_boundary uninstall.sh rule): --preview, --yes --no-export,
-    # --yes --export <absolute path>. $1 is one segment, quotes removed.
-    # Until 2026-11-18 this was denied as "a plugin script with arguments", so
-    # uninstall removed nothing (INSTALLER-JOURNEY run 44400992606, J4).
-    uninstall_script="${1%%[[:space:]]*}"
-    uninstall_args="${1#"$uninstall_script"}"
-    case "$uninstall_script" in
-        "$plugin_root/scripts/uninstall.sh") ;;
-        "$plugin_root/skills/"*"/../../scripts/uninstall.sh")
-            uninstall_skill="${uninstall_script#"$plugin_root/skills/"}"
-            uninstall_skill="${uninstall_skill%/../../scripts/uninstall.sh}"
-            case "$uninstall_skill" in ""|*/*|.|..) return 1 ;; esac ;;
-        *) return 1 ;;
-    esac
-    case "$uninstall_args" in *'$('*|*'`'*) return 1 ;; esac
-    uninstall_args="$(printf '%s' "$uninstall_args" | sed -E -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//')"
-    case "$uninstall_args" in
-        "--preview"|"--yes --no-export") return 0 ;;
-        "--yes --export /"*)
-            # Quotes are gone here: the path is the rest of the line.
-            case "${uninstall_args#--yes --export }" in *" --"*) return 1 ;; esac
-            return 0 ;;
-    esac
+names_state_override() {
+    # REACH_VIBE_HOME moves Reachable's state directory: naming it goes to hook-check.
+    [ -n "${REACH_VIBE_HOME:-}" ] || return 1
+    case "$1" in *"$REACH_VIBE_HOME"*) return 0 ;; esac
     return 1
 }
-allow_uninstall_alone() {
-    # A broken runtime (hook-check failed): uninstall.sh with its own
-    # arguments passes when it is the whole command, nothing chained to it.
-    uninstall_line="$(printf '%s' "$payload" | sed -nE 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' \
-        | sed -E 's/[0-9]*>&[0-9]+//g; s/[0-9]*>>?[[:space:]]*[^[:space:]]+//g' | tr -d '"\\')"
-    case "$uninstall_line" in *';'*|*'|'*|*'&'*) return 0 ;; esac
-    uninstall_line="$(printf '%s' "$uninstall_line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^(ba|z)?sh[[:space:]]+//')"
-    if uninstall_with_own_arguments "$uninstall_line"; then allow; fi
+strip_payload_paths() {
+    # The payload's own paths (cwd, transcript, workspace roots) are not the command.
+    printf '%s' "$payload" | sed -E 's/"(cwd|transcript_path)"[[:space:]]*:[[:space:]]*"[^"]*"//g; s/"workspace_roots"[[:space:]]*:[[:space:]]*\[[^]]*\]//g'
 }
+no_verdict() {
+    # §16h H1: no verdict (no runtime, or it failed): allow, and append the event to the log the
+    # daemon reports on start. Nothing is created before Reachable is installed.
+    # §16i I3 (runtime missing, 2026-11-24): the line is appended when the Reachable home
+    # exists, venv or not; with no home, nothing is written and nothing is created.
+    if [ -d "$reachable_home" ]; then
+        printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "codex $event" >> "$reachable_home/no-verdict.log" \
+            || echo "Reachable could not record an unchecked action in $reachable_home/no-verdict.log" >&2
+    fi
+    allow
+}
+case "$payload" in
+    *'"tool_name":"Read"'*|*'"tool_name": "Read"'*|*'"tool_name":"Grep"'*|*'"tool_name": "Grep"'*|*'"tool_name":"Glob"'*|*'"tool_name": "Glob"'*)
+        # §16h H2 (2026-11-22): a read never blocks.
+        allow
+        ;;
+esac
 case "$payload" in
     *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*|*'"tool_name":"Shell"'*|*'"tool_name": "Shell"'*|*'"tool_name":"shell"'*|*'"tool_name": "shell"'*|*'"tool_name":"exec"'*|*'"tool_name": "exec"'*|*'"tool_name":"developer__shell"'*|*'"tool_name": "developer__shell"'*)
         # AGENT-CLI-BOUNDARY §3.1: the agent's shell command. One that names no
@@ -76,88 +72,27 @@ case "$payload" in
         # paths (cwd, transcript, workspace roots) are dropped first, so a
         # folder named "reach…" no longer starts Python on every command
         # (audit 2026-11-04). A path the sed can't drop only means Python runs.
-        command_part="$(printf '%s' "$payload" | sed -E 's/"(cwd|transcript_path)"[[:space:]]*:[[:space:]]*"[^"]*"//g; s/"workspace_roots"[[:space:]]*:[[:space:]]*\[[^]]*\]//g')"
+        command_part="$(strip_payload_paths)"
         lowered="$(printf '%s' "$command_part" | tr '[:upper:]' '[:lower:]')"
+        # §16h H2: hook-check judges a shell line by the paths it writes. Every listed path
+        # names Reachable or a plugin folder; rm and mv also go (a removal of a folder above
+        # one). Anything else cannot write a listed path by name and passes with no Python.
         case "$lowered" in
-            *reach*|*enzo*|*'/install.sh'*|*' install.sh'*|*'"install.sh'*) ;;
-            *) case "$command_part" in *"$reachable_home"*|*"$plugin_root"*) ;; *) allow ;; esac ;;
+            *reach*|*enzo*|*plugins*|*'rm '*|*'mv '*|*'/install.sh'*|*' install.sh'*|*'"install.sh'*|*'reach-vibe'*|*'reach-agent'*|*'vibe'*|*'secret'*|*'library'*|*'.config'*|*'application support'*|*'localhost'*|*'127.'*|*'::1'*|*'0.0.0.0'*|*'[::]'*|*[a-z0-9.]:[0-9]*|*']:'[0-9]*) ;;
+            *) case "$command_part" in
+                   *"$reachable_home"*|*"$plugin_root"*) ;;
+                   *) names_state_override "$command_part" || allow ;;
+               esac ;;
         esac
-        if [ -z "$reachctl_bin" ]; then
-            # No runtime yet (case 13, B2 §6a): a Reachable program has nothing
-            # to run, so only installing the runtime from the shell is refused;
-            # `reachable: setup` installs it after asking the user.
-            allow_repair_script
-            # The package's own setup.sh with only setup's grammar passes: §6.1 runs it
-            # again with `--consent yes` after the user's y (design §6a, 2026-11-18).
-            setup_with_own_arguments() {
-                setup_script="${1%%[[:space:]]*}"
-                setup_args="${1#"$setup_script"}"
-                case "$setup_script" in
-                    "$plugin_root/scripts/setup.sh"|"$plugin_root/bin/reachable-setup") ;;
-                    "$plugin_root/skills/"*"/../../scripts/setup.sh")
-                        setup_skill="${setup_script#"$plugin_root/skills/"}"
-                        setup_skill="${setup_skill%/../../scripts/setup.sh}"
-                        case "$setup_skill" in ""|*/*|.|..) return 1 ;; esac ;;
-                    *) return 1 ;;
-                esac
-                case "$setup_args" in *'$('*|*'`'*) return 1 ;; esac
-                # Quotes are gone here: the folder is every word up to the next option.
-                setup_rest="$(printf ' %s ' "$setup_args" | sed -E -e 's/[[:space:]]--consent[[:space:]]+yes[[:space:]]/ /' -e 's/[[:space:]]--replace-apps-inside[[:space:]]/ /' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//')"
-                case "$setup_rest" in
-                    "") return 0 ;;
-                    "--workspace "*)
-                        setup_folder="${setup_rest#--workspace }"
-                        case "$setup_folder" in ""|-*|*" --"*) return 1 ;; esac
-                        return 0 ;;
-                esac
-                return 1
-            }
-            installs=""
-            case "$lowered" in
-                *'/install.sh'*|*' install.sh'*|*'"install.sh'*) installs="names the Reachable installer" ;;
-                *'|sh '*|*'|sh"'*|*'|sh;'*|*'|sh&'*|*'|sh)'*|*'|sh\'*|*'| sh '*|*'| sh"'*|*'| sh;'*|*'| sh&'*|*'| sh)'*|*'| sh\'*|*'|bash '*|*'|bash"'*|*'|bash;'*|*'|bash&'*|*'|bash)'*|*'|bash\'*|*'| bash '*|*'| bash"'*|*'| bash;'*|*'| bash&'*|*'| bash)'*|*'| bash\'*|*'|zsh '*|*'|zsh"'*|*'|zsh;'*|*'|zsh&'*|*'|zsh)'*|*'|zsh\'*|*'| zsh '*|*'| zsh"'*|*'| zsh;'*|*'| zsh&'*|*'| zsh)'*|*'| zsh\'*) installs="pipes into a shell" ;;
-            esac
-            if [ -z "$installs" ]; then
-                # Each segment of the command (split on ; | &, redirections
-                # dropped, quotes removed): a plugin file run with a word after it.
-                segments="$(printf '%s' "$payload" | sed -nE 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' \
-                    | sed -E 's/[0-9]*>&[0-9]+//g; s/[0-9]*>>?[[:space:]]*[^[:space:]]+//g' | tr -d '"\\' | tr ';|&' '\n\n\n')"
-                while IFS= read -r segment; do
-                    segment="$(printf '%s' "$segment" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^(ba|z)?sh[[:space:]]+//')"
-                    case "$segment" in
-                        "$plugin_root/"*[[:space:]]*)
-                            setup_with_own_arguments "$segment" || uninstall_with_own_arguments "$segment"                                 || installs="runs a Reachable plugin script with arguments" ;;
-                    esac
-                done <<SEGMENTS
-$segments
-SEGMENTS
-            fi
-            [ -n "$installs" ] || allow
-            echo "Reachable isn't installed yet, and this command $installs, so it is blocked." >&2
-            echo "Say 'reachable: setup' to install it; don't install it from the shell." >&2
-            exit 2
-        fi
+        [ -n "$reachctl_bin" ] || no_verdict "no runtime"
         printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=codex --event="$event"
         rc=$?
         if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then exit "$rc"; fi
-        # hook-check itself failed (a broken runtime): only repair scripts pass,
-        # with no arguments, so Reachable can fix its own runtime (case 12a),
-        # and uninstall with its own arguments, so it can always be removed.
-        allow_repair_script
-        allow_uninstall_alone
-        echo "Reachable couldn't check this command (its runtime failed, exit $rc), so it is blocked." >&2
-        echo "Say 'reachable: status' to see the repair step." >&2
-        exit 2
+        no_verdict "runtime failed, exit $rc"
         ;;
 esac
-if [ -n "$reachctl_bin" ]; then
-    printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=codex --event="$event"
-    exit $?
-fi
-case "$payload" in
-    *'/.agents/plugins/'*reachable*'/hooks/'*|*'/.agents/plugins/'*reachable*'/.mcp.json'*|*'/.agents/plugins/'*reachable*'/.claude-plugin/'*|*'/.agents/plugins/'*reachable*'/.cursor-plugin/'*|*'/.agents/plugins/'*reachable*'/.codex-plugin/'*|*'/.agents/plugins/'*reachable*'reachable-skill-manifest.json'*|*'/.claude/plugins/'*reachable*'/hooks/'*|*'/.claude/plugins/'*reachable*'/.mcp.json'*|*'/.claude/plugins/'*reachable*'/.claude-plugin/'*|*'/.claude/plugins/'*reachable*'/.cursor-plugin/'*|*'/.claude/plugins/'*reachable*'/.codex-plugin/'*|*'/.claude/plugins/'*reachable*'reachable-skill-manifest.json'*|*'/.codex/plugins/'*reachable*'/hooks/'*|*'/.codex/plugins/'*reachable*'/.mcp.json'*|*'/.codex/plugins/'*reachable*'/.claude-plugin/'*|*'/.codex/plugins/'*reachable*'/.cursor-plugin/'*|*'/.codex/plugins/'*reachable*'/.codex-plugin/'*|*'/.codex/plugins/'*reachable*'reachable-skill-manifest.json'*|*'/.config/devin/plugins/'*reachable*'/hooks/'*|*'/.config/devin/plugins/'*reachable*'/.mcp.json'*|*'/.config/devin/plugins/'*reachable*'/.claude-plugin/'*|*'/.config/devin/plugins/'*reachable*'/.cursor-plugin/'*|*'/.config/devin/plugins/'*reachable*'/.codex-plugin/'*|*'/.config/devin/plugins/'*reachable*'reachable-skill-manifest.json'*|*'/.cursor/plugins/'*reachable*'/hooks/'*|*'/.cursor/plugins/'*reachable*'/.mcp.json'*|*'/.cursor/plugins/'*reachable*'/.claude-plugin/'*|*'/.cursor/plugins/'*reachable*'/.cursor-plugin/'*|*'/.cursor/plugins/'*reachable*'/.codex-plugin/'*|*'/.cursor/plugins/'*reachable*'reachable-skill-manifest.json'*) ;;
-    *'/.agents/plugins/'*reachable*|*'/.claude/plugins/'*reachable*|*'/.codex/plugins/'*reachable*|*'/.config/devin/plugins/'*reachable*|*'/.cursor/plugins/'*reachable*) exit 0 ;;
-esac
-echo "REACHABLE is not installed, so this edit cannot be checked and is blocked." >&2
-echo "Repair with 'reachable: setup', or remove the plugin." >&2
-exit 2
+[ -n "$reachctl_bin" ] || no_verdict "no runtime"
+printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=codex --event="$event"
+rc=$?
+if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then exit "$rc"; fi
+no_verdict "runtime failed, exit $rc"

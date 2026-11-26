@@ -1,4 +1,120 @@
 {
+  "agents": {
+    "claude_code": {
+      "display_name": "Claude Code",
+      "hook_tell_files": [
+        ".claude/settings.json"
+      ],
+      "managed_block_files": [],
+      "mcp_config_files": [],
+      "plugin_parent_dirs": [
+        ".claude/plugins",
+        ".claude/plugins/cache/*/*",
+        ".claude/plugins/marketplaces/*/plugins",
+        ".claude/plugins/marketplaces/*/plugins/*",
+        ".claude/plugins/marketplaces/reachable-local/plugins"
+      ],
+      "registration_cli": "claude",
+      "skill_link_roots": [],
+      "skill_roots": [],
+      "workspace_files": [
+        ".claude/settings.json"
+      ]
+    },
+    "codex": {
+      "display_name": "Codex",
+      "hook_tell_files": [],
+      "managed_block_files": [
+        ".codex/AGENTS.md"
+      ],
+      "mcp_config_files": [
+        ".codex/config.toml"
+      ],
+      "plugin_parent_dirs": [
+        ".agents/plugins/plugins",
+        ".codex/plugins"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [],
+      "skill_roots": [],
+      "workspace_files": []
+    },
+    "cursor": {
+      "display_name": "Cursor",
+      "hook_tell_files": [
+        ".cursor/hooks.json"
+      ],
+      "managed_block_files": [],
+      "mcp_config_files": [
+        ".cursor/mcp.json"
+      ],
+      "plugin_parent_dirs": [
+        ".cursor/plugins",
+        ".cursor/plugins/local"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [],
+      "skill_roots": [],
+      "workspace_files": [
+        ".cursor/hooks.json",
+        ".cursor/mcp.json"
+      ]
+    },
+    "devin": {
+      "display_name": "Devin",
+      "hook_tell_files": [
+        ".config/devin/config.json"
+      ],
+      "managed_block_files": [],
+      "mcp_config_files": [
+        ".config/devin/mcp_config.json"
+      ],
+      "plugin_parent_dirs": [
+        ".config/devin/plugins"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [
+        ".config/devin/skills"
+      ],
+      "skill_roots": [
+        ".config/devin/skills"
+      ],
+      "workspace_files": []
+    },
+    "goose": {
+      "display_name": "Goose",
+      "hook_tell_files": [],
+      "managed_block_files": [],
+      "mcp_config_files": [
+        ".config/goose/config.yaml"
+      ],
+      "plugin_parent_dirs": [
+        ".agents/plugins",
+        ".config/goose/extensions"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [],
+      "skill_roots": [],
+      "workspace_files": []
+    },
+    "opencode": {
+      "display_name": "OpenCode",
+      "hook_tell_files": [],
+      "managed_block_files": [],
+      "mcp_config_files": [
+        ".config/opencode/opencode.json"
+      ],
+      "plugin_parent_dirs": [
+        ".config/opencode/extensions"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [],
+      "skill_roots": [
+        ".config/opencode/skills"
+      ],
+      "workspace_files": []
+    }
+  },
   "app_names": [
     "reach-vibe",
     "reach-agent"
@@ -23,6 +139,13 @@
       "audit-logs"
     ]
   },
+  "legacy_hook_package_dirs": [
+    ".agents/plugins/reachable",
+    ".claude/plugins/reachable",
+    ".codex/plugins/reachable",
+    ".config/devin/plugins/reachable-plugin-installer",
+    ".cursor/plugins/reachable"
+  ],
   "managed_block_files": [
     {
       "begin": "<!-- BEGIN REACHABLE GATE 1 -- managed, edits are overwritten -->",
@@ -30,7 +153,6 @@
       "path": ".codex/AGENTS.md"
     }
   ],
-  "managed_blocks_state": "managed-blocks.json",
   "mcp_config_files": [
     ".codex/config.toml",
     ".config/devin/mcp_config.json",
@@ -59,7 +181,7 @@
   "skill_link_roots": [
     ".config/devin/skills"
   ],
-  "skills_ledger": "skills-ledger.json",
+  "sqlite_connect_seconds": 30.0,
   "withdrawn_skills": {
     "reachable-path-probe": [
       "6e4a2bc61dc242393d07f36b64de243e978d85ca357c31c043532ef974008982",

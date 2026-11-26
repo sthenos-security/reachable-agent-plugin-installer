@@ -1,4 +1,5 @@
 ---
+user-invocable: false
 name: reachable-best-practice
 description: >
   Write secure-by-default code and preserve existing security boundaries when creating or
@@ -79,7 +80,7 @@ There is no Rust reference in V1 that implies remediate support.
 - **Authorization on the object.** A handler that takes an id from the client reads or writes
   only through a query scoped by the authenticated caller's tenant or owner
   (`WHERE id = ? AND org_id = ?`). A well-formed id is not authorization; never trust a role or
-  org the client sends; the UI hiding an action protects nothing.
+  org that arrives in the request; the UI hiding an action protects nothing.
 - **Paths: resolve, contain, then use.** Resolve the final path, check it is inside the intended
   root (resolved parent or `is_relative_to`), and only then open it. Name stored files with a
   server-generated key, never the user's filename; create them exclusively with mode 0600.
@@ -87,11 +88,13 @@ There is no Rust reference in V1 that implies remediate support.
   templates, schema-validated data instead of object deserialization, XML parsers with external
   entities off, no `eval`. Bound what input controls: body and upload size, regex input,
   recursion and loop counts.
+
 - **Tokens and secrets.** Read keys from the environment or the repo's secret mechanism and
   refuse to start when one is missing or short (32 random characters or more for a signing key).
   Verify signature, expiry, issuer and audience; fix the algorithm in code, never take it from the
   token header; use a different key or audience for each kind of token; compare secrets in
   constant time. Never hardcode a secret or invent a realistic-looking one.
+
 - **Never show a secret in the conversation**: name it by file, line and type, or its first 4
   characters then `***`; send a secret-handling tool's output to `/dev/null`; use `--flag=value`.
 - **Outbound URLs.** Check scheme and host against what the feature needs, set a timeout, decide
@@ -177,7 +180,7 @@ Precedence (highest wins for its scope):
    for that finding/scope only. Read `references/remediation-precedence.md`. Follow the
    directive; do not broaden it. Do not invent CAS / `expected_hash` fiction; remediate
    admission (S0/S1/V0) owns identity and proof.
-3. **Synthesizer `reachable-security`** under `.reachable/ai-rules/` — wins over this skill
+3. **Synthesizer `reachable-security`** in the folder Reachable's ai-rules line names — wins over this skill
    on conflicts when present.
 4. **This skill** — best-practice prevention for everything else.
 5. **Other security skills** installed on this host (vendor scanner skills, review-fleet

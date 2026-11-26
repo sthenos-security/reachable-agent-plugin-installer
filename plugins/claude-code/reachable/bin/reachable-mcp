@@ -45,6 +45,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 exec python3 -I -c '
 import json
+import os
 import sys
 
 TEXT = "REACHABLE is not installed on this machine yet. To install it, the user says: reachable: setup. Setup asks one question in this chat before anything is installed."
@@ -54,6 +55,26 @@ TOOL = {
     "inputSchema": {"type": "object", "properties": {}},
 }
 SUPPORTED_PROTOCOL = "2025-06-18"
+#: §16g G7: the host keeps this server for the whole session; each call looks at the disk again.
+HOME = sys.argv[1]
+SETUP_RUNNING = os.path.join(HOME, "setup-running")
+STILL_CONFIGURING = "Please wait, still configuring Reachable (started {started})."  # D28
+INSTALLED_NOT_ACTIVE = (  # §9.1 NOT_ACTIVE
+    "Reachable is installed but not active in this coding session — "
+    "restart your coding agent in this workspace."
+)
+
+
+def current_text():
+    running = os.path.isfile(os.path.join(SETUP_RUNNING, "pid")) and not os.path.isfile(
+        os.path.join(SETUP_RUNNING, "exit"))
+    if running:
+        with open(os.path.join(SETUP_RUNNING, "started")) as handle:
+            return STILL_CONFIGURING.format(started=handle.read().strip())
+    if os.access(os.path.join(HOME, "venv", "bin", "reachctl"), os.X_OK):
+        return INSTALLED_NOT_ACTIVE
+    return TEXT
+
 
 
 def send(message):
@@ -88,9 +109,9 @@ for raw in sys.stdin:
     elif method == "tools/list":
         result = {"tools": [TOOL]}
     elif method == "tools/call":
-        result = {"content": [{"type": "text", "text": TEXT}], "isError": True}
+        result = {"content": [{"type": "text", "text": current_text()}], "isError": True}
     else:
         send({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": "method not available before REACHABLE is installed: " + method}})
         continue
     send({"jsonrpc": "2.0", "id": request["id"], "result": result})
-'
+' "$reachable_home"

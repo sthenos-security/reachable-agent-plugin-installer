@@ -9,7 +9,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "reachable: python3 is required to verify the plugin content pin" >&2
   exit 1
 fi
-python3 - "$package_root" <<'PY'
+python3 -I - "$package_root" <<'PY'
 import hashlib
 import json
 import sys

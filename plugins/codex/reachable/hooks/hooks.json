@@ -24,12 +24,35 @@
         "matcher": "apply_patch|Bash"
       }
     ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "\"${PLUGIN_ROOT}/bin/reachable-hook\" session_start",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "startup|resume|clear|compact"
+      }
+    ],
     "Stop": [
       {
         "hooks": [
           {
             "command": "\"${PLUGIN_ROOT}/bin/reachable-hook\" stop",
             "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "\"${PLUGIN_ROOT}/bin/reachable-hook\" pre_submit_prompt",
+            "timeout": 125,
             "type": "command"
           }
         ]

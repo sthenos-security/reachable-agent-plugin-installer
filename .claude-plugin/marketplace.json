@@ -1,5 +1,5 @@
 {
-  "description": "REACHABLE by Sthenos Security - reachability-verified AppSec and AI supply-chain scanning, plus autonomous remediation, wired into Claude Code.",
+  "description": "We automatically fix every security issue in your code that a code change can fix, and list the rest as advisories.",
   "name": "sthenos-security",
   "owner": {
     "email": "support@sthenosec.com",
@@ -14,7 +14,7 @@
         "url": "https://sthenosec.com"
       },
       "category": "security",
-      "description": "Install, verify and drive the REACHABLE local runtime from Claude Code. Adds the reachable MCP server and the reachable: setup / status / settings skills.",
+      "description": "We automatically fix every security issue in your code that a code change can fix, and list the rest as advisories.",
       "homepage": "https://sthenosec.com",
       "keywords": [
         "security",
@@ -30,7 +30,7 @@
       "name": "reachable",
       "repository": "https://github.com/sthenos-security/reachable-agent-plugin-installer",
       "source": "./plugins/claude-code/reachable",
-      "version": "1.0.0b285"
+      "version": "1.0.0b289"
     }
   ]
 }

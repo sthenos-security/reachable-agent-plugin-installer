@@ -2,7 +2,7 @@
   "author": {
     "name": "Sthenos Security, Inc."
   },
-  "description": "REACHABLE setup and local agent integration for Codex.",
+  "description": "We automatically fix every security issue in your code that a code change can fix, and list the rest as advisories.",
   "homepage": "https://sthenosec.com",
   "interface": {
     "capabilities": [
@@ -18,7 +18,7 @@
     ],
     "developerName": "Sthenos Security, Inc.",
     "displayName": "REACHABLE",
-    "longDescription": "REACHABLE provides local setup, status, and remediation control-plane integration for Codex through the installed Reachable daemon.",
+    "longDescription": "We automatically fix every security issue in your code that a code change can fix, and list the rest as advisories.",
     "shortDescription": "Set up REACHABLE local agent integration."
   },
   "keywords": [
@@ -34,5 +34,5 @@
   "license": "LicenseRef-Sthenos-Proprietary",
   "name": "reachable",
   "repository": "https://github.com/sthenos-security/reachable-agent-plugin-installer",
-  "version": "1.0.0-beta.285"
+  "version": "1.0.0-beta.289"
 }

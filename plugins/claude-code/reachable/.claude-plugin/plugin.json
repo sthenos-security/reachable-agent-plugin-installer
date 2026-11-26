@@ -2,7 +2,7 @@
   "author": {
     "name": "Sthenos Security, Inc."
   },
-  "description": "REACHABLE setup/status bootstrap for Claude Code.",
+  "description": "We automatically fix every security issue in your code that a code change can fix, and list the rest as advisories.",
   "name": "reachable",
-  "version": "1.0.0b285"
+  "version": "1.0.0b289"
 }

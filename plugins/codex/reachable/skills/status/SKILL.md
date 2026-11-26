@@ -10,4 +10,4 @@ root as the directory that contains both `scripts/` and `skills/`,
 then run exactly this wrapper by absolute path: `$PLUGIN_ROOT/scripts/status.sh`.
 
 
-Start your reply with the `answer` lines of the output, exactly and in order. Add details only when asked.
+Relay the output exactly, including the Details link. Add details only when asked.

@@ -1,5 +1,7 @@
 REACHABLE adapter for Claude Code
 
+We automatically fix every security issue in your code that a code change can fix, and list the rest as advisories.
+
 This wrapper is a thin plugin installer package. It does not contain scanner logic.
 It installs the REACHABLE agent wrapper into the agent. Full runtime setup happens only when the user runs reachable: setup.
 

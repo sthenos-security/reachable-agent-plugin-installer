@@ -197,8 +197,19 @@ def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List
     marketplaces = our_claude_marketplaces(home=home, timeout=timeout)
     plugins = json.loads(run_host_cli(step, [claude, "plugin", "list", "--json"], timeout=timeout))
     for plugin in plugins:
-        if plugin["id"] not in CLAUDE_PLUGIN_IDS and not is_reachable_package_dir(Path(plugin["installPath"])):
-            continue
+        if plugin["id"] not in CLAUDE_PLUGIN_IDS:
+            if "installPath" not in plugin and str(plugin["id"]).rpartition("@")[2] == "builtin":
+                # Claude Code's own plugins (`<name>@builtin`) ship inside the host and have no
+                # installPath: they are not our package, so they are not removed.
+                continue
+            if "installPath" not in plugin:
+                raise FullUninstallError(
+                    step,
+                    f"{plugin['id']} has no installPath in `claude plugin list --json`, so whether it is "
+                    "ours cannot be read",
+                )
+            if not is_reachable_package_dir(Path(plugin["installPath"])):
+                continue
         scope = plugin["scope"]
         cwd: Optional[Path] = None
         if scope in ("project", "local"):
@@ -221,6 +232,27 @@ def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List
     return removed
 
 
+#: The Codex marketplaces our plugin is installed from: the curl installer's
+#: personal catalog, and the public GitHub catalog (`codex plugin marketplace add`).
+CODEX_MARKETPLACES = ("personal", "sthenos-security")
+
+
+def codex_marketplaces_with_ours(home: Path) -> List[str]:
+    """Our marketplaces whose Codex cache holds our package.
+
+    Measured on codex-cli 0.169: `codex plugin add reachable@sthenos-security`
+    writes ~/.codex/plugins/cache/sthenos-security/reachable/<version>/.
+    """
+    return [
+        marketplace
+        for marketplace in CODEX_MARKETPLACES
+        if any(
+            is_reachable_package_dir(version_dir)
+            for version_dir in sorted((home / ".codex" / "plugins" / "cache" / marketplace / "reachable").glob("*"))
+        )
+    ]
+
+
 def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_json: EditJson) -> List[str]:
     step = "codex plugin"
     # The `personal` marketplace file is written by the plugin installer and
@@ -232,27 +264,42 @@ def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_json: Ed
         ours_listed = any(our_codex_catalog_entry(entry, home) for entry in document["plugins"])
 
     removed: List[str] = []
+    # 2026-11-19 (Al, Claude Code only): `reachable: uninstall` stopped on
+    # `codex plugin list --json` timing out at 60 s. A full listing fetches
+    # Codex's remote catalog (69 s measured, codex-cli 0.169) on a machine
+    # where Reachable was never registered with Codex. The CLI is asked only
+    # when Codex holds a trace of our plugin, and only about our marketplaces
+    # (`-m`, under 1 s measured).
     codex = shutil.which("codex")
-    if codex is not None:
-        try:
-            listing = json.loads(run_host_cli(step, [codex, "plugin", "list", "--json"], timeout=timeout))
-        except FullUninstallError as exc:
-            # Older Codex CLIs can be present without supporting plugin
-            # commands. Our installer writes a local personal catalog; its
-            # marked entries are removed below and its marked package by the
-            # package-dir step. Unrelated CLI errors still stop.
-            unsupported = (
-                "unexpected argument 'list'" in str(exc)
-                or "unrecognized subcommand 'plugin'" in str(exc)
-            )
-            if not unsupported:
-                raise
-            listing = {"installed": []}
-        for plugin in listing["installed"]:
-            if is_reachable_package_dir(Path(plugin["source"]["path"])):
-                if act:
-                    run_host_cli(step, [codex, "plugin", "remove", plugin["pluginId"]], timeout=timeout)
-                removed.append(f"codex plugin {plugin['pluginId']}")
+    # Only a marketplace holding a trace of ours is asked about, so a missing
+    # marketplace never stops the uninstall (audit of 184d55d63).
+    to_ask = codex_marketplaces_with_ours(home)
+    if ours_listed and "personal" not in to_ask:
+        to_ask.insert(0, "personal")
+    if codex is not None and to_ask:
+        for marketplace in to_ask:
+            try:
+                listing = json.loads(run_host_cli(
+                    step, [codex, "plugin", "list", "--json", "-m", marketplace], timeout=timeout
+                ))
+            except FullUninstallError as exc:
+                # Older Codex CLIs can be present without supporting plugin
+                # commands. Our installer writes a local personal catalog; its
+                # marked entries are removed below and its marked package by the
+                # package-dir step. Unrelated CLI errors still stop.
+                unsupported = (
+                    "unexpected argument 'list'" in str(exc)
+                    or "unrecognized subcommand 'plugin'" in str(exc)
+                    or "unexpected argument '-m'" in str(exc)
+                )
+                if not unsupported:
+                    raise
+                listing = {"installed": []}
+            for plugin in listing["installed"]:
+                if is_reachable_package_dir(Path(plugin["source"]["path"])):
+                    if act:
+                        run_host_cli(step, [codex, "plugin", "remove", plugin["pluginId"]], timeout=timeout)
+                    removed.append(f"codex plugin {plugin['pluginId']}")
     if ours_listed:
         if act:
             # Re-read under the file's lock and drop only our entries: the
@@ -351,13 +398,6 @@ def remove_package_dirs(
     return removed
 
 
-def ledgered_skill_roots(ledger_path: Path) -> List[str]:
-    """The skill roots the skills ledger records we copied into (none without a ledger)."""
-    if not ledger_path.is_file():
-        return []
-    return sorted(json.loads(ledger_path.read_text(encoding="utf-8"))["roots"])
-
-
 def is_shipped_copy(skill_dir: Path, digests: frozenset) -> bool:
     """True when `skill_dir` is exactly one `SKILL.md` that an earlier pack shipped."""
     if skill_dir.is_symlink() or not skill_dir.is_dir():
@@ -391,11 +431,16 @@ def withdrawn_skills_in(
 
 
 def remove_ledgered_skills(
-    *, ledger_path: Path, names: Tuple[str, ...], withdrawn: Dict[str, frozenset], act: bool
+    *, roots: List[str], names: Tuple[str, ...], withdrawn: Dict[str, frozenset], act: bool,
+    only_roots: Optional[Tuple[Path, ...]] = None,
 ) -> List[str]:
-    """Gate 1 skills copied into hosts with no package format, from the roots the ledger records."""
+    """Gate 1 skills copied into hosts with no package format, from the roots the record holds.
+
+    `only_roots`: one agent's skill roots (§16d D27); None is every root."""
     removed: List[str] = []
-    for root in ledgered_skill_roots(ledger_path):
+    for root in roots:
+        if only_roots is not None and Path(root) not in only_roots:
+            continue
         for name in names:
             skill_dir = Path(root) / name
             if skill_dir.is_dir():
@@ -410,24 +455,122 @@ def remove_ledgered_skills(
 # ------------------------------------------------------------ U3.6 user-level tells
 
 
-def strip_managed_hook_entries(hooks: Dict[str, Any]) -> int:
-    """Drop `_reach_gate1_managed` entries from every event; return the count."""
-    dropped = 0
+#: Scripts our package ships that a hook entry runs (design U12, I3).
+SHIPPED_HOOK_SCRIPTS: Tuple[str, ...] = ("hooks/inject-directive.sh", "bin/reachable-hook")
+
+
+def legacy_hook_scripts(home: Path, package_dirs: Tuple[str, ...]) -> frozenset:
+    """Every absolute script path an older build put in a user hook file: a
+    shipped script under a package folder only our installer writes (I3)."""
+    return frozenset(str(home / d / s) for d in package_dirs for s in SHIPPED_HOOK_SCRIPTS)
+
+
+def _hook_command_script(command: Any) -> Optional[str]:
+    """The program a hook command runs: its first word, or the quoted string it
+    starts with (ours are written with `shlex.quote`/`shlex.join`)."""
+    if not isinstance(command, str) or not command.strip():
+        return None
+    text = command.strip()
+    if text[0] in "\"'":
+        end = text.find(text[0], 1)
+        return text[1:end] if end > 0 else None
+    return text.split()[0]
+
+
+def is_legacy_hook_group(group: Any, legacy_scripts: frozenset) -> bool:
+    """An unmarked hook group whose every hook runs one of our shipped scripts (I3)."""
+    if not isinstance(group, dict) or group.get(GATE1_MANAGED_KEY):
+        return False
+    inner = group.get("hooks")
+    if not isinstance(inner, list) or not inner:
+        return False
+    return all(isinstance(h, dict) and _hook_command_script(h.get("command")) in legacy_scripts for h in inner)
+
+
+def strip_managed_hook_entries(hooks: Dict[str, Any], *, legacy_scripts: frozenset) -> Tuple[int, int]:
+    """Drop our hook groups from every event: `_reach_gate1_managed` ones, and
+    unmarked ones an older build wrote (I3). Returns (marked, legacy) counts."""
+    marked = legacy = 0
     for event in list(hooks):
         entries = hooks[event]
         if not isinstance(entries, list):
             continue
-        kept = [e for e in entries if not (isinstance(e, dict) and e.get(GATE1_MANAGED_KEY))]
-        dropped += len(entries) - len(kept)
+        kept = []
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get(GATE1_MANAGED_KEY):
+                marked += 1
+            elif is_legacy_hook_group(entry, legacy_scripts):
+                legacy += 1
+            else:
+                kept.append(entry)
         if kept:
             hooks[event] = kept
         else:
             del hooks[event]
-    return dropped
+    return marked, legacy
 
 
-def remove_hook_tells(*, files: Tuple[Path, ...], act: bool, lock: Lock, write_bytes: WriteBytes) -> List[str]:
-    """Our `_reach_gate1_managed` hook entries in each user hook file; the rest is the user's."""
+def backup_copy(path: Path) -> Path:
+    """`<path>.reachable-backup-<UTC stamp>` beside `path`, same mode (U10 "Backup")."""
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target = path.with_name(f"{path.name}{BACKUP_INFIX}{stamp}")
+    count = 1
+    while target.exists():
+        count += 1
+        target = path.with_name(f"{path.name}{BACKUP_INFIX}{stamp}-{count}")
+    shutil.copy2(path, target)
+    return target
+
+
+#: The journal's event name for the read grant in Claude Code's user settings (J18 b): the
+#: `hook_entries` row (path, READ_GRANT_EVENT, folder) records the exact value setup added.
+READ_GRANT_EVENT = "permissions.additionalDirectories"
+
+
+def read_grants_by_path(entries: List[Tuple[str, str, str]]) -> Dict[str, Tuple[str, ...]]:
+    """The journalled read-grant values per settings file, from `InstallRecord.hook_entries()`."""
+    grants: Dict[str, List[str]] = {}
+    for path, event, value in entries:
+        if event == READ_GRANT_EVENT:
+            grants.setdefault(path, []).append(value)
+    return {path: tuple(values) for path, values in grants.items()}
+
+
+def remove_read_grants(document: Dict[str, Any], values: Any, *, path: Path) -> int:
+    """Remove exactly `values` from `permissions.additionalDirectories`; drop the list, then
+    `permissions`, only when that removal emptied them. Returns how many were removed."""
+    permissions = document.get("permissions")
+    if permissions is None:
+        return 0
+    if not isinstance(permissions, dict):
+        raise ValueError(f"{path}: 'permissions' is not a JSON object")
+    directories = permissions.get("additionalDirectories")
+    if directories is None:
+        return 0
+    if not isinstance(directories, list):
+        raise ValueError(f"{path}: 'permissions.additionalDirectories' is not a JSON array")
+    kept = [item for item in directories if item not in values]
+    removed = len(directories) - len(kept)
+    if not removed:
+        return 0
+    if kept:
+        permissions["additionalDirectories"] = kept
+    else:
+        del permissions["additionalDirectories"]
+        if not permissions:
+            del document["permissions"]
+    return removed
+
+
+def remove_hook_tells(
+    *, files: Tuple[Path, ...], legacy_scripts: frozenset, act: bool, lock: Lock, write_bytes: WriteBytes,
+    read_grants: Dict[str, Tuple[str, ...]],
+) -> List[str]:
+    """Our hook groups in each user hook file (marked, and I3 older unmarked ones),
+    and the read grant setup journalled for that file (J18 b, by exact value);
+    the rest is the user's. A file holding older entries is backed up first."""
     removed: List[str] = []
     for path in files:
         if not path.is_file():
@@ -440,14 +583,23 @@ def remove_hook_tells(*, files: Tuple[Path, ...], act: bool, lock: Lock, write_b
             # json.loads raises and the command stops, naming nothing removed yet.
             document = json.loads(text)
             hooks = document.get("hooks")
-            if not isinstance(hooks, dict):
-                continue
-            if strip_managed_hook_entries(hooks):
+            marked = legacy = 0
+            if isinstance(hooks, dict):
+                marked, legacy = strip_managed_hook_entries(hooks, legacy_scripts=legacy_scripts)
+                if not hooks:
+                    del document["hooks"]
+            granted = remove_read_grants(document, read_grants.get(str(path.resolve()), ()), path=path)
+            if marked or legacy or granted:
                 if act:
-                    if not hooks:
-                        del document["hooks"]
+                    if legacy:
+                        backup_copy(path)
                     write_bytes(path, (json.dumps(document, indent=2, default=str) + "\n").encode("utf-8"))
-                removed.append(f"gate 1 hooks in {path}")
+                if marked:
+                    removed.append(f"Reachable's safety hooks in {path}")
+                if legacy:
+                    removed.append(f"{legacy} Reachable hook entries from an older version in {path}")
+                if granted:
+                    removed.append(f"Reachable's read access to its rules folder in {path}")
     return removed
 
 
@@ -495,16 +647,6 @@ def without_block(existing: str, begin_i: int, end_i: int, end: str) -> str:
     return existing[:begin_i] + after
 
 
-def recorded_block_digest(state_path: Path, path: Path) -> Optional[str]:
-    """The digest the managed-blocks record holds for `path` (None: never recorded)."""
-    if not state_path.is_file():
-        return None
-    payload = json.loads(state_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or not isinstance(payload.get("blocks"), dict):
-        raise ValueError(f"{state_path}: managed-blocks state is not {{'blocks': {{...}}}}")
-    return payload["blocks"].get(str(path), {}).get("sha256")
-
-
 # ------------------------------------------------------------- marked spans (U10)
 
 #: Begin/end markers of the spans setup writes into a file that is not ours
@@ -538,6 +680,384 @@ def read_text_exact(path: Path) -> str:
 
 def text_bytes(text: str) -> bytes:
     return text.encode("utf-8", "surrogateescape")
+
+
+# ------------------------------------------------------------ the install record (U12)
+
+#: `~/.reachable/install.db` (design §16e, U12): every change setup makes
+#: outside REACHABLE_HOME. Standard library only, read with no runtime (U9).
+INSTALL_DB_NAME = "install.db"
+INSTALL_DB_SCHEMA_VERSION = 1
+#: What a `changes` journal row is about. A new kind is a schema change.
+CHANGE_KINDS: Tuple[str, ...] = (
+    "span", "owned_file", "json_entry", "created_dir", "registration", "skill_copy", "managed_block",
+)
+_INSTALL_DB_DDL: Tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS install (
+        schema_version INTEGER NOT NULL,
+        created_utc TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS changes (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        path TEXT NOT NULL,
+        anchor TEXT NOT NULL,
+        writer TEXT NOT NULL,
+        version TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+        written_utc TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS marked_files (
+        path TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        syntax TEXT NOT NULL,
+        restore_mode INTEGER,
+        created INTEGER NOT NULL,
+        owned INTEGER NOT NULL,
+        rest_sha256 TEXT,
+        written_utc TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS marked_spans (
+        path TEXT NOT NULL REFERENCES marked_files(path) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        anchor TEXT NOT NULL,
+        anchor_offset INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        PRIMARY KEY (path, position))""",
+    """CREATE TABLE IF NOT EXISTS created_dirs (
+        path TEXT PRIMARY KEY,
+        position INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS registrations (
+        cli TEXT NOT NULL,
+        name TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        PRIMARY KEY (cli, name, scope))""",
+    """CREATE TABLE IF NOT EXISTS managed_blocks (
+        path TEXT PRIMARY KEY,
+        sha256 TEXT NOT NULL,
+        written_utc TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS skill_roots (
+        root TEXT PRIMARY KEY,
+        host TEXT NOT NULL,
+        pack_version TEXT NOT NULL,
+        pack_manifest_sha256 TEXT,
+        installed_utc TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS skill_files (
+        root TEXT NOT NULL REFERENCES skill_roots(root) ON DELETE CASCADE,
+        relpath TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        PRIMARY KEY (root, relpath))""",
+    """CREATE TABLE IF NOT EXISTS hook_entries (
+        path TEXT NOT NULL,
+        event TEXT NOT NULL,
+        command TEXT NOT NULL,
+        PRIMARY KEY (path, event, command))""",
+)
+
+
+def _utc_now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+class InstallRecord:
+    """`install.db`. One short connection per call, so a daemon thread and a
+    setup process each see the other's commits. `timeout` is SQLite's busy
+    wait: the global config's `sqlite_connect_seconds`, passed in."""
+
+    def __init__(self, path: Path, *, timeout: float) -> None:
+        self.path = Path(path)
+        self.timeout = float(timeout)
+
+    @contextlib.contextmanager
+    def _connect(self, *, write: bool) -> Iterator[Any]:
+        import sqlite3
+
+        # Readers return "nothing recorded" for a record not created yet; a
+        # read that reaches here without the file is a bug in this class.
+        if not write and not self.path.is_file():
+            raise FileNotFoundError(f"{self.path}: no install record")
+        if write and not self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Created 0600 before SQLite opens it: it names every file setup touched.
+            # O_CREAT without O_EXCL: two setups creating it at once both succeed.
+            os.close(os.open(str(self.path), os.O_CREAT | os.O_WRONLY, 0o600))
+        con = sqlite3.connect(str(self.path), timeout=self.timeout, isolation_level=None)
+        try:
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if write:
+                for statement in _INSTALL_DB_DDL:
+                    con.execute(statement)
+                if con.execute("SELECT COUNT(*) FROM install").fetchone()[0] == 0:
+                    con.execute("INSERT INTO install (schema_version, created_utc) VALUES (?, ?)",
+                                (INSTALL_DB_SCHEMA_VERSION, _utc_now()))
+            row = con.execute("SELECT schema_version FROM install").fetchone()
+            if row is None or row[0] != INSTALL_DB_SCHEMA_VERSION:
+                raise ValueError(f"{self.path}: install record schema {row} is not {INSTALL_DB_SCHEMA_VERSION}")
+            yield con
+            con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+
+    # -- the journal: pending before a change, done after it -----------------
+
+    def begin(self, *, kind: str, path: str, anchor: str, writer: str, version: str) -> int:
+        if kind not in CHANGE_KINDS:
+            raise ValueError(f"unknown install-record kind {kind!r}; expected one of {CHANGE_KINDS}")
+        with self._connect(write=True) as con:
+            cursor = con.execute(
+                "INSERT INTO changes (kind, path, anchor, writer, version, state, written_utc)"
+                " VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (kind, path, anchor, writer, version, _utc_now()),
+            )
+            return int(cursor.lastrowid)
+
+    def done(self, change_id: int) -> None:
+        """Mark a change made; it replaces the older done row for the same (kind, path, anchor)."""
+        with self._connect(write=True) as con:
+            row = con.execute("SELECT kind, path, anchor FROM changes WHERE id = ?", (change_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"{self.path}: no change {change_id}")
+            con.execute("DELETE FROM changes WHERE kind = ? AND path = ? AND anchor = ? AND id != ?",
+                        (row[0], row[1], row[2], change_id))
+            con.execute("UPDATE changes SET state = 'done' WHERE id = ?", (change_id,))
+
+    def close_changes(self, *, path: str) -> None:
+        """Forget every journal row for `path`: its change was undone, or checked and settled."""
+        with self._connect(write=True) as con:
+            con.execute("DELETE FROM changes WHERE path = ?", (path,))
+
+    def changes(self, *, state: Optional[str] = None) -> List[Dict[str, Any]]:
+        if not self.path.is_file():
+            return []
+        keys = ("id", "kind", "path", "anchor", "writer", "version", "state", "written_utc")
+        query = f"SELECT {', '.join(keys)} FROM changes"
+        with self._connect(write=False) as con:
+            if state is None:
+                rows = con.execute(query + " ORDER BY id").fetchall()
+            else:
+                rows = con.execute(query + " WHERE state = ? ORDER BY id", (state,)).fetchall()
+        return [dict(zip(keys, row)) for row in rows]
+
+    # -- marked spans and owned files (U10) ----------------------------------
+
+    def files(self) -> Dict[str, Any]:
+        """Every marked or owned file record, in the shape `cut_spans` reads."""
+        if not self.path.is_file():
+            return {}
+        with self._connect(write=False) as con:
+            heads = con.execute(
+                "SELECT path, owner, syntax, restore_mode, created, owned, rest_sha256, written_utc FROM marked_files"
+            ).fetchall()
+            spans = con.execute(
+                "SELECT path, anchor, anchor_offset, length, sha256 FROM marked_spans ORDER BY path, position"
+            ).fetchall()
+        by_path: Dict[str, List[Dict[str, Any]]] = {}
+        for path, anchor, offset, length, sha in spans:
+            by_path.setdefault(path, []).append({"anchor": anchor, "offset": offset, "length": length, "sha256": sha})
+        return {
+            path: {"owner": owner, "syntax": syntax, "restore_mode": restore_mode, "created": bool(created),
+                   "owned": bool(owned), "rest_sha256": rest, "spans": by_path.get(path, []), "written_at": written}
+            for path, owner, syntax, restore_mode, created, owned, rest, written in heads
+        }
+
+    def save_file(self, path: str, record: Optional[Dict[str, Any]]) -> None:
+        with self._connect(write=True) as con:
+            _save_file(con, path, record)
+
+    # -- folders setup created ----------------------------------------------
+
+    def folders(self) -> List[str]:
+        if not self.path.is_file():
+            return []
+        with self._connect(write=False) as con:
+            return [row[0] for row in con.execute("SELECT path FROM created_dirs ORDER BY position")]
+
+    def add_folders(self, folders: List[str]) -> None:
+        with self._connect(write=True) as con:
+            _add_folders(con, folders)
+
+    def forget_folders(self, folders: List[str]) -> None:
+        with self._connect(write=True) as con:
+            con.executemany("DELETE FROM created_dirs WHERE path = ?", [(f,) for f in folders])
+
+    # -- host-CLI registrations ---------------------------------------------
+
+    def registrations(self) -> List[Dict[str, str]]:
+        if not self.path.is_file():
+            return []
+        with self._connect(write=False) as con:
+            rows = con.execute("SELECT cli, name, scope FROM registrations ORDER BY cli, name, scope").fetchall()
+        return [{"cli": cli, "name": name, "scope": scope} for cli, name, scope in rows]
+
+    def add_registration(self, *, cli: str, name: str, scope: str) -> None:
+        with self._connect(write=True) as con:
+            con.execute("INSERT OR IGNORE INTO registrations (cli, name, scope) VALUES (?, ?, ?)", (cli, name, scope))
+
+    def forget_registration(self, *, cli: str, name: str) -> None:
+        with self._connect(write=True) as con:
+            con.execute("DELETE FROM registrations WHERE cli = ? AND name = ?", (cli, name))
+
+    # -- Gate 1 managed blocks (`~/.codex/AGENTS.md`) -------------------------
+
+    def block_digest(self, path: str) -> Optional[str]:
+        if not self.path.is_file():
+            return None
+        with self._connect(write=False) as con:
+            row = con.execute("SELECT sha256 FROM managed_blocks WHERE path = ?", (path,)).fetchone()
+        return None if row is None else str(row[0])
+
+    def save_block(self, path: str, sha256: str) -> None:
+        with self._connect(write=True) as con:
+            con.execute("INSERT OR REPLACE INTO managed_blocks (path, sha256, written_utc) VALUES (?, ?, ?)",
+                        (path, sha256, _utc_now()))
+
+    # -- copied Gate 1 skills --------------------------------------------------
+
+    def skill_roots(self) -> Dict[str, Dict[str, Any]]:
+        if not self.path.is_file():
+            return {}
+        with self._connect(write=False) as con:
+            roots = con.execute(
+                "SELECT root, host, pack_version, pack_manifest_sha256, installed_utc FROM skill_roots"
+            ).fetchall()
+            files = con.execute("SELECT root, relpath, sha256 FROM skill_files").fetchall()
+        digests: Dict[str, Dict[str, str]] = {}
+        for root, rel, sha in files:
+            digests.setdefault(root, {})[rel] = sha
+        return {
+            root: {"host": host, "pack_version": version, "pack_manifest_sha256": manifest,
+                   "installed_at": installed, "files": digests.get(root, {})}
+            for root, host, version, manifest, installed in roots
+        }
+
+    def save_skill_root(self, root: str, entry: Dict[str, Any]) -> None:
+        with self._connect(write=True) as con:
+            _save_skill_root(con, root, entry)
+
+    # -- Gate 1 hook entries in user hook files ------------------------------
+
+    def hook_entries(self) -> List[Tuple[str, str, str]]:
+        if not self.path.is_file():
+            return []
+        with self._connect(write=False) as con:
+            rows = con.execute("SELECT path, event, command FROM hook_entries ORDER BY path, event, command")
+            return [(str(p), str(e), str(c)) for p, e, c in rows]
+
+    def set_hook_entries(self, path: str, entries: List[Tuple[str, str]]) -> None:
+        """The (event, command) pairs that are ours in `path` now; replaces what was recorded for it."""
+        with self._connect(write=True) as con:
+            con.execute("DELETE FROM hook_entries WHERE path = ?", (path,))
+            con.executemany("INSERT OR IGNORE INTO hook_entries (path, event, command) VALUES (?, ?, ?)",
+                            [(path, event, command) for event, command in entries])
+
+    # -- older records -------------------------------------------------------
+
+    def import_legacy(self, *, managed_blocks_json: Path, skills_ledger_json: Path) -> List[Path]:
+        """Copy an older install's `managed-blocks.json` and `skills-ledger.json` into
+        this record in one transaction; return the files read (the caller deletes them)."""
+        read: List[Path] = []
+        with self._connect(write=True) as con:
+            if managed_blocks_json.is_file():
+                _import_managed_blocks(con, managed_blocks_json)
+                read.append(managed_blocks_json)
+            if skills_ledger_json.is_file():
+                _import_skills_ledger(con, skills_ledger_json)
+                read.append(skills_ledger_json)
+        return read
+
+
+def _save_file(con: Any, path: str, record: Optional[Dict[str, Any]]) -> None:
+    con.execute("DELETE FROM marked_files WHERE path = ?", (path,))
+    if record is None:
+        return
+    con.execute(
+        "INSERT INTO marked_files (path, owner, syntax, restore_mode, created, owned, rest_sha256, written_utc)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (path, record["owner"], record["syntax"], record["restore_mode"], int(bool(record["created"])),
+         int(bool(record["owned"])), record["rest_sha256"], record["written_at"]),
+    )
+    con.executemany(
+        "INSERT INTO marked_spans (path, position, anchor, anchor_offset, length, sha256) VALUES (?, ?, ?, ?, ?, ?)",
+        [(path, i, s["anchor"], s["offset"], s["length"], s["sha256"]) for i, s in enumerate(record["spans"])],
+    )
+
+
+def _add_folders(con: Any, folders: List[str]) -> None:
+    start = con.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM created_dirs").fetchone()[0]
+    for offset, folder in enumerate(folders):
+        con.execute("INSERT OR IGNORE INTO created_dirs (path, position) VALUES (?, ?)", (folder, start + offset))
+
+
+def _save_skill_root(con: Any, root: str, entry: Dict[str, Any]) -> None:
+    con.execute("DELETE FROM skill_roots WHERE root = ?", (root,))
+    con.execute(
+        "INSERT INTO skill_roots (root, host, pack_version, pack_manifest_sha256, installed_utc) VALUES (?, ?, ?, ?, ?)",
+        (root, entry["host"], entry["pack_version"], entry["pack_manifest_sha256"], entry["installed_at"]),
+    )
+    con.executemany("INSERT INTO skill_files (root, relpath, sha256) VALUES (?, ?, ?)",
+                    [(root, rel, sha) for rel, sha in sorted(entry["files"].items())])
+
+
+def _import_managed_blocks(con: Any, path: Path) -> None:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path}: managed-blocks state is not an object")
+    for name, record in load_span_records(path).items():
+        # A record from before `written_at` existed is stamped with the import time.
+        stamped = record if "written_at" in record else {**record, "written_at": _utc_now()}
+        _save_file(con, name, stamped)
+    _add_folders(con, load_created_folders(path))
+    for registration in load_registrations(path):
+        con.execute("INSERT OR IGNORE INTO registrations (cli, name, scope) VALUES (?, ?, ?)",
+                    (registration["cli"], registration["name"], registration["scope"]))
+    blocks = payload["blocks"] if "blocks" in payload else {}
+    if not isinstance(blocks, dict):
+        raise ValueError(f"{path}: managed-blocks state 'blocks' is not an object")
+    for name, block in blocks.items():
+        con.execute("INSERT OR REPLACE INTO managed_blocks (path, sha256, written_utc) VALUES (?, ?, ?)",
+                    (name, block["sha256"], block["written_at"] if "written_at" in block else _utc_now()))
+
+
+def _import_skills_ledger(con: Any, path: Path) -> None:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("roots"), dict):
+        raise ValueError(f"{path}: skills ledger is not {{'roots': {{...}}}}")
+    for root, entry in payload["roots"].items():
+        _save_skill_root(con, root, {
+            "host": entry["host"],
+            "pack_version": entry["pack_version"],
+            "pack_manifest_sha256": entry["pack_manifest_sha256"] if "pack_manifest_sha256" in entry else None,
+            "installed_at": entry["installed_at"] if "installed_at" in entry else _utc_now(),
+            "files": entry["files"] if entry.get("files") is not None else {},
+        })
+
+
+#: The JSON records an install made before `install.db` (U12: read, never written).
+LEGACY_RECORD_NAMES: Tuple[str, str] = ("managed-blocks.json", "skills-ledger.json")
+#: How uninstall found what setup recorded; named in the preview (U12).
+RECORD_DB, RECORD_LEGACY, RECORD_NONE = "install record", "older install record", "no install record"
+
+
+def open_install_record(reachable_home: Path, *, timeout: float) -> Tuple[InstallRecord, str]:
+    """The record uninstall reads and how it was found. An older install's JSON
+    records are copied into a scratch `install.db` (removed at exit) so one
+    reader serves both; with neither, an empty scratch record."""
+    db = reachable_home / INSTALL_DB_NAME
+    if db.is_file():
+        return InstallRecord(db, timeout=timeout), RECORD_DB
+    scratch_dir = Path(tempfile.mkdtemp(prefix="reachable-uninstall-record-"))
+    import atexit
+
+    atexit.register(shutil.rmtree, scratch_dir, True)
+    record = InstallRecord(scratch_dir / INSTALL_DB_NAME, timeout=timeout)
+    managed, ledger = (reachable_home / name for name in LEGACY_RECORD_NAMES)
+    read = record.import_legacy(managed_blocks_json=managed, skills_ledger_json=ledger)
+    return record, RECORD_LEGACY if read else RECORD_NONE
 
 
 def load_span_records(state_path: Path) -> Dict[str, Any]:
@@ -786,12 +1306,35 @@ def remove_reachable_dirs(
             if act:
                 directory.unlink()
         elif directory.is_dir():
+            removed.extend(_keep_logs(directory, act=act))
             if act:
                 shutil.rmtree(directory)
         else:
             continue
         removed.append(str(directory))
     return removed
+
+
+#: Unified design §16i I6: what a removal keeps, moved out before the folder goes, so a failure
+#: that preceded it can still be diagnosed.
+KEPT_LOGS = ("logs", "no-verdict.log", "adherence.jsonl")
+
+
+def _keep_logs(directory: Path, *, act: bool) -> List[str]:
+    """Move `directory`'s logs to a dated folder beside it; the lines that say where."""
+    present = [directory / name for name in KEPT_LOGS if (directory / name).exists()]
+    if not present:
+        return []
+    # Microseconds: two removals in one second (a rerun, U12 "every removal step skips what is
+    # already gone", or two app folders under one parent) must not name the same folder.
+    now = time.time()
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)) + f"{int(now % 1 * 1_000_000):06d}Z"
+    destination = directory.parent / f"reachable-logs-{stamp}"
+    if act:
+        destination.mkdir()
+        for item in present:
+            shutil.move(str(item), str(destination / item.name))
+    return [f"{item} -- logs kept in {destination}" for item in present]
 
 
 def app_dir_candidates(
@@ -835,7 +1378,65 @@ def app_dir_candidates(
 # ======================================================== U9: run with no runtime
 
 LAYOUT_FILE = "uninstall-layout.json"
-NO_RUNTIME_NOTE = "The REACHABLE runtime is missing or broken, so this uninstall runs without it (U9)."
+NO_RUNTIME_NOTE = "Remove Reachable for one agent when its program is missing or not working (U9, §16d D27)."
+LEFT_BY_HAND = "Reachable's entries in {path} may stay; remove lines mentioning reachable by hand if you want them gone."
+
+# §16d D26/D27, the owner's lines (2026-11-22). The preview is at most 3 lines; every path and
+# per-agent item is printed after DETAILS_HEADER, which the agent shows only when the user says
+# "details".
+DETAILS_HEADER = "Details:"
+YOUR_CODE = "Your code isn't touched."
+OTHER_FILES_STAY = "Reachable files from other agents stay."
+# §16i I1 (2026-11-23): the answer is typed as `reachable: continue` / `reachable: exit`, a line the
+# prompt hook adds after this preview; "Reply yes" is gone.
+ASK = "Remove it?"
+ASK_DETAILS = 'Remove it? (Say "details" to see every file first.)'
+ASK_DETAILS_EVERYWHERE = ('Remove it? (Say "details" to see every file first, or "everywhere" '
+                          "to remove it from {agent}.)")
+LAST_PLUGIN = ("This removes Reachable from this computer: the plugin, its settings, saved keys and scan "
+               "database. Your scans won't be kept. " + YOUR_CODE)
+NEVER_SET_UP = "This removes the Reachable plugin from {agent}. " + YOUR_CODE
+FROM_AGENT = "This removes Reachable from {agent}. " + YOUR_CODE
+FROM_APP = "This removes Reachable from {app}{db}. " + YOUR_CODE + " Your other apps keep Reachable."
+FROM_APP_DB = ", including its scan database; its scans won't be kept"
+REMOVED = "Reachable is removed."
+REMOVED_FROM = "Reachable is removed from {where}."
+AUDIT_KEPT = "Your audit trail is kept in ~/.reachable-cache/audit-logs; delete it if you don't need it."
+LEFT_LINE = '{count} old settings entr{ies} {were} left; say "details" to see {them}.'
+DIDNT_FINISH = 'Reachable couldn\'t finish removing itself; say "details" to see what\'s left.'
+_COUNT_WORDS = ("Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten")
+
+
+def preview_lines(*, scope: str, agent: str, app: str = "", set_up: bool, machine: bool,
+                  other_files: bool, db_goes: bool = False) -> List[str]:
+    """The user's preview (§16d D27 (4)). `scope`: "app" or "agent"; `machine`: the last plugin goes."""
+    if scope == "app":
+        return [FROM_APP.format(app=app, db=FROM_APP_DB if db_goes else ""),
+                ASK_DETAILS_EVERYWHERE.format(agent=agent)]
+    if not set_up:
+        first = NEVER_SET_UP.format(agent=agent)
+    elif machine:
+        first = LAST_PLUGIN
+    else:
+        first = FROM_AGENT.format(agent=agent)
+    if other_files:
+        return [first, OTHER_FILES_STAY, ASK_DETAILS]
+    return [first, ASK if not set_up else ASK_DETAILS]
+
+
+def done_lines(*, scope: str, agent: str, app: str = "", machine: bool, left: int, audit_kept: bool) -> List[str]:
+    """What the user reads after yes (§16d D26 (7), D27 (4))."""
+    if scope == "app":
+        lines = [REMOVED_FROM.format(where=app)]
+    elif machine:
+        lines = [REMOVED] + ([AUDIT_KEPT] if audit_kept else [])
+    else:
+        lines = [REMOVED_FROM.format(where=agent)]
+    if left:
+        count = _COUNT_WORDS[left] if left < len(_COUNT_WORDS) else str(left)
+        lines.append(LEFT_LINE.format(count=count, ies="y" if left == 1 else "ies",
+                                      were="was" if left == 1 else "were", them="it" if left == 1 else "them"))
+    return lines
 #: Exit codes of the no-runtime run: done; stopped or something left; usage refused.
 EXIT_DONE, EXIT_NOT_DONE, EXIT_USAGE = 0, 1, 2
 
@@ -1108,6 +1709,167 @@ def unrecorded_workspace_wiring(workspace: Path, recorded: Tuple[Path, ...]) -> 
     return found
 
 
+#: The folder Reachable keeps inside each wired app (footprint table "workspace files": the
+#: ai-rules mirror, the remediation mirror, outcomes, proofs, the write guard). `quarantine/` holds
+#: files the app's own repo shipped under `.reachable/ai-rules` (design rule 77): the user's, kept.
+APP_STATE_DIR = ".reachable"
+APP_STATE_KEPT = ("quarantine",)
+
+
+#: The line an earlier setup added to the app's `.git/info/exclude` under a `# REACHABLE: ` comment
+#: (design J18 f). Setup writes nothing into the app any more (J17); uninstall removes this one.
+APP_EXCLUDE_LINE = "/.reachable/"
+APP_EXCLUDE_MARK = "# REACHABLE: "
+
+
+def _app_exclude_file(workspace: Path) -> Optional[Path]:
+    """The `info/exclude` git reads for this work tree, or None outside git. The same rule as
+    reach_agent/git_exclude.py (that module cannot be imported here): `.git` is a directory or a
+    `gitdir:` pointer, and a linked worktree's `commondir` names the shared git directory."""
+    dot = workspace / ".git"
+    if dot.is_dir():
+        gd = dot
+    elif dot.is_file():
+        first = dot.read_text(encoding="utf-8").splitlines()[0].strip()
+        if not first.startswith("gitdir:"):
+            raise ValueError(f"{dot} is a file but not a 'gitdir:' pointer: {first!r}")
+        target = Path(first[len("gitdir:"):].strip())
+        gd = target if target.is_absolute() else (workspace / target).resolve()
+    else:
+        return None
+    common = gd / "commondir"
+    if common.is_file():
+        target = Path(common.read_text(encoding="utf-8").strip())
+        gd = target if target.is_absolute() else (gd / target).resolve()
+    return gd / "info" / "exclude"
+
+
+def remove_marked_exclude_line(workspace: Path, *, act: bool) -> List[str]:
+    """The marked `/.reachable/` exclude line an earlier setup wrote, with its comment. A line the
+    user wrote without our comment above it is theirs and stays."""
+    exclude = _app_exclude_file(workspace)
+    if exclude is None or not exclude.is_file():
+        return []
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    kept: List[str] = []
+    found = False
+    for i, text in enumerate(lines):
+        if text == APP_EXCLUDE_LINE and i > 0 and lines[i - 1].startswith(APP_EXCLUDE_MARK):
+            kept.pop()
+            found = True
+            continue
+        kept.append(text)
+    if not found:
+        return []
+    if act:
+        exclude.write_text("".join(f"{t}\n" for t in kept), encoding="utf-8")
+    return [f"exclude line {APP_EXCLUDE_LINE} in {exclude}"]
+
+
+def remove_app_state_dirs(workspaces: List[str], *, act: bool) -> Tuple[List[str], List[str]]:
+    """(removed, kept) for `<app>/.reachable/` in each wired app, and the marked exclude line an
+    earlier setup wrote for it. A symlinked folder is the repo's, never followed. The folder itself
+    goes when nothing of the user's is left in it."""
+    removed: List[str] = []
+    kept: List[str] = []
+    for workspace in workspaces:
+        removed.extend(remove_marked_exclude_line(Path(workspace), act=act))
+        folder = Path(workspace) / APP_STATE_DIR
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        left = False
+        for child in sorted(folder.iterdir()):
+            if child.name in APP_STATE_KEPT:
+                kept.append(f"{child} (files the app's repo shipped, moved aside by Reachable; yours)")
+                left = True
+                continue
+            if act:
+                if child.is_symlink() or not child.is_dir():
+                    child.unlink()
+                else:
+                    shutil.rmtree(child)
+            removed.append(f"app folder {child}")
+        if act and not left:
+            folder.rmdir()
+    return removed, kept
+
+
+_OLD_ENTRY_TABLES = ("mcpServers", "mcp", "servers", "mcp_servers")
+
+
+def _names_reachable(value: Any) -> bool:
+    text = json.dumps(value)
+    return any(word in text for word in REACHABLE_WIRING_WORDS)
+
+
+def _without_old_json_entries(doc: Any) -> Any:
+    """`doc` minus what an install from before the markers wrote: a server named `reachable` in an
+    MCP table, and any hook entry whose command runs Reachable (§16d D26 (6))."""
+    if isinstance(doc, dict):
+        out = {}
+        for key, value in doc.items():
+            if key in _OLD_ENTRY_TABLES and isinstance(value, dict):
+                value = {k: v for k, v in value.items() if not k.lower().startswith("reachable")}
+            out[key] = _without_old_json_entries(value)
+        return out
+    if isinstance(doc, list):
+        return [_without_old_json_entries(item) for item in doc
+                if not (isinstance(item, dict) and _names_reachable(item))]
+    return doc
+
+
+def _without_old_toml_tables(text: str) -> str:
+    """`text` minus every `[mcp_servers.reachable…]` table (Codex's config.toml)."""
+    kept: List[str] = []
+    dropping = False
+    for line in text.splitlines(keepends=True):
+        head = line.strip()
+        if head.startswith("["):
+            name = head.strip("[]").replace('"', "").replace("'", "").strip()
+            dropping = name.startswith("mcp_servers.reachable")
+        if not dropping:
+            kept.append(line)
+    return "".join(kept)
+
+
+def remove_old_entries(paths: Tuple[Path, ...], *, act: bool, lock: Lock, write_bytes: WriteBytes) -> Tuple[List[str], List[Path]]:
+    """Remove what an install from before the markers wrote (§16d D26 (6)): (removed, left).
+
+    JSON and TOML files are cleaned; a file still naming Reachable afterwards (another format, or
+    unreadable) is left and returned, so the caller can say one line about it.
+    """
+    removed: List[str] = []
+    left: List[Path] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        with lock(path):
+            text = read_text_exact(path)
+            if not any(word in text for word in REACHABLE_WIRING_WORDS) and "mcp_servers.reachable" not in text:
+                continue
+            new = None
+            if path.suffix == ".json":
+                try:
+                    doc = json.loads(text)
+                except ValueError:
+                    doc = None
+                if doc is not None:
+                    cleaned = _without_old_json_entries(doc)
+                    if cleaned != doc:
+                        new = json.dumps(cleaned, indent=2) + "\n"
+            elif path.suffix == ".toml":
+                cleaned_text = _without_old_toml_tables(text)
+                if cleaned_text != text:
+                    new = cleaned_text
+            if new is None or any(word in new for word in REACHABLE_WIRING_WORDS):
+                left.append(path)
+                continue
+            if act:
+                write_bytes(path, text_bytes(new))
+            removed.append(f"Reachable's old entries in {path}")
+    return removed, left
+
+
 class NoRuntimeUninstall:
     """The U9 run: the U3 steps that need no runtime, in U3 order, from the shipped layout."""
 
@@ -1124,6 +1886,10 @@ class NoRuntimeUninstall:
         )
         #: Edited marked entries found by the last listing or run, left unchanged.
         self.warnings: List[str] = []
+        #: What setup recorded (U12): `install.db`, an older install's JSON records, or none.
+        self.record, self.record_source = open_install_record(
+            reachable_home, timeout=float(layout["sqlite_connect_seconds"]))
+        self.legacy_scripts = legacy_hook_scripts(home, tuple(layout["legacy_hook_package_dirs"]))
 
     def _rel(self, key: str) -> Tuple[Path, ...]:
         return tuple(self.home / rel for rel in self.layout[key])
@@ -1171,7 +1937,6 @@ class NoRuntimeUninstall:
             _write_bytes_keep_mode(path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
 
     def _managed_blocks(self, act: bool) -> List[str]:
-        state = self.reachable_home / self.layout["managed_blocks_state"]
         removed: List[str] = []
         for entry in self.layout["managed_block_files"]:
             path = (self.home / entry["path"]).resolve()
@@ -1180,7 +1945,7 @@ class NoRuntimeUninstall:
             with self.lock(path):
                 existing = path.read_text(encoding="utf-8")
                 found = removable_block(existing, path=path, begin=entry["begin"], end=entry["end"],
-                                        last_sha256=recorded_block_digest(state, path))
+                                        last_sha256=self.record.block_digest(str(path)))
                 if found is None:
                     continue
                 if act:
@@ -1189,55 +1954,207 @@ class NoRuntimeUninstall:
                         _write_bytes_keep_mode(path, updated.encode("utf-8"))
                     else:
                         path.unlink()
-                removed.append(f"gate 1 block in {path}")
+                removed.append(f"Reachable's safety hook in {path}")
         return removed
 
-    def steps(self) -> List[Tuple[str, Step]]:
-        layout, home = self.layout, self.home
-        parents, link_roots = self._rel("plugin_parent_dirs"), self._rel("skill_link_roots")
-        data_dirs = (self.reachable_home, *self._rel("data_dirs"), *self.app_dirs)
-        withdrawn = {name: frozenset(d) for name, d in layout["withdrawn_skills"].items()}
+    # --- §16d D27: one agent's pieces, and the machine's -------------------------------
+
+    def _agent(self, agent: str) -> Dict[str, Any]:
+        return self.layout["agents"][agent]
+
+    def _records_of(self, agent: Optional[str]) -> Dict[str, Any]:
+        """Setup's recorded in-file entries that are `agent`'s; None: the ones no agent owns."""
+        records = self.record.files()
+        return {name: rec for name, rec in records.items() if self._owner(Path(name)) == agent}
+
+    def _owner(self, path: Path) -> Optional[str]:
+        """The agent whose file `path` is, by the layout's per-agent files; None: shared by all."""
+        owners = [agent for agent, spec in self.layout["agents"].items()
+                  if path in [self.home / rel for key in ("hook_tell_files", "managed_block_files", "mcp_config_files")
+                              for rel in spec[key]]
+                  or any(path.as_posix().endswith("/" + rel) for rel in spec["workspace_files"])]
+        if len(owners) > 1:
+            raise ValueError(f"{path} is listed for more than one agent: {owners}")
+        return owners[0] if owners else None
+
+    def _block_entries(self, agent: str) -> List[Dict[str, str]]:
+        own = set(self._agent(agent)["managed_block_files"])
+        return [entry for entry in self.layout["managed_block_files"] if entry["path"] in own]
+
+    def _agent_old_entry_files(self, agent: str) -> Tuple[Path, ...]:
+        spec = self._agent(agent)
+        return tuple(p for p in self._old_entry_files()
+                     if p in [self.home / rel for rel in spec["mcp_config_files"]]
+                     or any(p.as_posix().endswith("/" + rel) for rel in spec["workspace_files"]))
+
+    def agent_steps(self, agent: str, *, with_host_cli: bool = True) -> List[Tuple[str, Step]]:
+        """What Reachable installed for `agent` only (§16d D27 (1)). `with_host_cli=False` lists
+        from files alone (another agent's pieces: never asks that agent's CLI)."""
+        spec, home = self._agent(agent), self.home
+        parents = tuple(home / rel for rel in spec["plugin_parent_dirs"])
+        link_roots = tuple(home / rel for rel in spec["skill_link_roots"])
+        withdrawn = {name: frozenset(d) for name, d in self.layout["withdrawn_skills"].items()}
+        claude_here = agent == "claude_code" and with_host_cli
+
+        # The agents whose plugin is registered with their own CLI; the others have only files.
+        host_cli = {
+            "claude_code": lambda act: remove_claude_code_plugins(home=home, act=act, timeout=self.timeout),
+            "codex": lambda act: remove_codex_plugins(home=home, act=act, timeout=self.timeout,
+                                                      edit_json=self._edit_json),
+        }
+
+        def unregister(act: bool) -> List[str]:
+            if not with_host_cli or agent not in host_cli:
+                return []
+            return host_cli[agent](act)
 
         def packages(act: bool) -> List[str]:
-            by_cli = () if act else tuple(loc for _n, loc in our_claude_marketplaces(home=home, timeout=self.timeout))
+            by_cli = () if act or not claude_here else tuple(
+                loc for _n, loc in our_claude_marketplaces(home=home, timeout=self.timeout))
             return remove_package_dirs(home=home, parents=parents, link_roots=link_roots, act=act,
                                        removed_by_host_cli=by_cli)
 
+        def blocks(act: bool) -> List[str]:
+            saved = self.layout["managed_block_files"]
+            self.layout["managed_block_files"] = self._block_entries(agent)
+            try:
+                return self._managed_blocks(act)
+            finally:
+                self.layout["managed_block_files"] = saved
+
+        def registrations(act: bool) -> List[str]:
+            cli = spec["registration_cli"]
+            return self._registrations(act, only_cli=cli) if cli and with_host_cli else []
+
+        def marked(act: bool) -> List[str]:
+            removed, warnings, _done = remove_marked_entries(
+                self._records_of(agent), act=act, lock=self.lock, write_bytes=_write_bytes_keep_mode)
+            self.warnings.extend(warnings)
+            return removed
+
+        def old(act: bool) -> List[str]:
+            removed, _left = remove_old_entries(self._agent_old_entry_files(agent), act=act, lock=self.lock,
+                                                write_bytes=_write_bytes_keep_mode)
+            return removed
+
         return [
-            # Remediation first, then scans, the daemon and MCP servers, each with
-            # its children; again before the data goes, for a server the host
-            # restarted meanwhile (the runtime path's order, cli._full_uninstall_steps).
-            ("stop REACHABLE processes", self._stop_processes),
-            ("unregister agent plugins", lambda act: [
-                *remove_claude_code_plugins(home=home, act=act, timeout=self.timeout),
-                *remove_codex_plugins(home=home, act=act, timeout=self.timeout, edit_json=self._edit_json),
-            ]),
+            ("unregister the agent plugin", unregister),
             ("delete plugin packages", packages),
             ("delete copied skills", lambda act: remove_ledgered_skills(
-                ledger_path=self.reachable_home / layout["skills_ledger"],
-                names=tuple(layout["gate1_skill_names"]), withdrawn=withdrawn, act=act)),
+                roots=sorted(self.record.skill_roots()),
+                names=tuple(self.layout["gate1_skill_names"]), withdrawn=withdrawn, act=act,
+                only_roots=tuple(home / rel for rel in spec["skill_roots"]))),
             ("remove user-level hooks", lambda act: [
-                *remove_hook_tells(files=self._rel("hook_tell_files"), act=act, lock=self.lock,
-                                   write_bytes=_write_bytes_keep_mode),
-                *self._managed_blocks(act),
+                *remove_hook_tells(files=tuple(home / rel for rel in spec["hook_tell_files"]),
+                                   legacy_scripts=self.legacy_scripts, act=act,
+                                   lock=self.lock, write_bytes=_write_bytes_keep_mode,
+                                   read_grants=read_grants_by_path(self.record.hook_entries())),
+                *blocks(act),
             ]),
+            ("remove MCP registrations", registrations),
+            ("remove marked entries", marked),
+            ("remove entries from earlier installs", old),
+        ]
+
+    def machine_steps(self) -> List[Tuple[str, Step]]:
+        """What every agent shares (§16d D27 (1)): goes with the last plugin only."""
+        layout, home = self.layout, self.home
+        data_dirs = (self.reachable_home, *self._rel("data_dirs"), *self.app_dirs)
+
+        def marked(act: bool) -> List[str]:
+            removed, warnings, _done = remove_marked_entries(
+                self._records_of(None), act=act, lock=self.lock, write_bytes=_write_bytes_keep_mode)
+            self.warnings.extend(warnings)
+            if act:
+                removed.extend(f"empty folder {folder} (created by setup)"
+                               for folder in prune_created_folders(self.record.folders(), act=True))
+            return removed
+
+        def old(act: bool) -> List[str]:
+            owned = {p for agent in layout["agents"] for p in self._agent_old_entry_files(agent)}
+            removed, _left = remove_old_entries(tuple(p for p in self._old_entry_files() if p not in owned),
+                                                act=act, lock=self.lock, write_bytes=_write_bytes_keep_mode)
+            return removed
+
+        def app_folders(act: bool) -> List[str]:
+            removed, kept = remove_app_state_dirs(self.wired_workspaces(), act=act)
+            self.warnings.extend(f"kept {item}" for item in kept)
+            return removed
+
+        return [
+            ("stop REACHABLE processes", self._stop_processes),
             ("remove the installer's PATH line", lambda act: remove_installer_path_lines(
                 home=home, act=act, write_bytes=_write_bytes_keep_mode)),
             ("remove MCP registrations", self._registrations),
-            ("remove marked MCP entries and workspace wiring", self._marked_entries),
+            ("remove shared marked entries", marked),
+            ("remove shared entries from earlier installs", old),
             ("stop REACHABLE processes started meanwhile", self._stop_processes),
+            ("remove the app folders Reachable kept", app_folders),
             ("delete REACHABLE data", lambda act: remove_reachable_dirs(
                 data_dirs, act=act, kept={home / rel: tuple(names) for rel, names in layout["kept_on_uninstall"].items()})),
         ]
 
-    def _state(self) -> Path:
-        return self.reachable_home / self.layout["managed_blocks_state"]
+    def uninstall_steps(self, agent: str, *, machine: bool) -> List[Tuple[str, Step]]:
+        """This agent's pieces; with the last plugin, Reachable's processes stop FIRST (U3 order:
+        nothing is removed under a running daemon) and the shared parts go last."""
+        if not machine:
+            return self.agent_steps(agent)
+        stop, *rest = self.machine_steps()
+        return [stop, *self.agent_steps(agent), *rest]
 
-    def _registrations(self, act: bool) -> List[str]:
+    def other_agents(self, agent: str) -> Tuple[List[str], Dict[str, List[str]]]:
+        """(agents still using Reachable, {agent: its Reachable files}) for every OTHER agent,
+        from files alone (§16d D27 (2)-(4))."""
+        plugins: List[str] = []
+        files: Dict[str, List[str]] = {}
+        for other in self.layout["agents"]:
+            if other == agent:
+                continue
+            listed = {name: step(False) for name, step in self.agent_steps(other, with_host_cli=False)}
+            found = [item for items in listed.values() for item in items]
+            found.extend(LEFT_BY_HAND.format(path=p) for p in self._left_files(other))
+            # In use: its plugin is installed, or entries setup recorded for it are still in place.
+            if any(item.startswith("package dir ") for item in listed["delete plugin packages"]) \
+                    or listed["remove marked entries"]:
+                plugins.append(other)
+            if found:
+                files[other] = found
+        return plugins, files
+
+    def _left_files(self, agent: str) -> List[Path]:
+        _removed, left = remove_old_entries(self._agent_old_entry_files(agent), act=False, lock=self.lock,
+                                            write_bytes=_write_bytes_keep_mode)
+        return left
+
+    def left_for(self, agent: str, *, machine: bool) -> List[str]:
+        """What this run cannot clean (§16d D26 (7)): this agent's files, and shared ones with the machine."""
+        left = [LEFT_BY_HAND.format(path=p) for p in self._left_files(agent)]
+        if machine:
+            owned = {p for a in self.layout["agents"] for p in self._agent_old_entry_files(a)}
+            _r, shared_left = remove_old_entries(tuple(p for p in self._old_entry_files() if p not in owned),
+                                                 act=False, lock=self.lock, write_bytes=_write_bytes_keep_mode)
+            left.extend(LEFT_BY_HAND.format(path=p) for p in shared_left)
+        return left
+
+
+    def record_notes(self) -> List[str]:
+        """How setup's record was found, and every change setup began but did not finish (U12)."""
+        notes = [f"{self.record_source}: {self.record.path}" if self.record_source == RECORD_DB
+                 else self.record_source]
+        notes.extend(
+            f"setup began but did not finish a {row['kind']} change to {row['path']} "
+            f"({row['writer']}, {row['written_utc']}); the steps above check that file"
+            for row in self.record.changes(state="pending")
+        )
+        return notes
+
+    def _registrations(self, act: bool, *, only_cli: Optional[str] = None) -> List[str]:
         """Host-CLI MCP registrations setup recorded (U10: Claude Code's `claude mcp add`)."""
         removed: List[str] = []
-        for registration in load_registrations(self._state()):
+        for registration in self.record.registrations():
             cli, name = str(registration["cli"]), str(registration["name"])
+            if only_cli is not None and Path(cli).name != only_cli:
+                continue
             # `claude mcp get <absent>` exits 0 and prints "No MCP server named";
             # presence is its `Type:` line (the runtime's `_claude_get_transport`).
             listing = run_host_cli("remove MCP registrations", [cli, "mcp", "get", name],
@@ -1250,34 +2167,67 @@ class NoRuntimeUninstall:
             removed.append(" ".join(argv))
         return removed
 
-    def _marked_entries(self, act: bool) -> List[str]:
-        removed, warnings, _done = remove_marked_entries(
-            load_span_records(self._state()), act=act, lock=self.lock,
-            write_bytes=_write_bytes_keep_mode)
-        self.warnings = warnings
-        if act:
-            removed.extend(f"empty folder {folder} (created by setup)"
-                           for folder in prune_created_folders(load_created_folders(self._state()), act=True))
-        return removed
+    def _old_entry_files(self) -> Tuple[Path, ...]:
+        recorded = tuple(Path(name) for name in self.record.files())
+        files = [f for w in self.wired_workspaces() for f in unrecorded_workspace_wiring(Path(w), recorded)]
+        files.extend(p for p in self._rel("mcp_config_files") if p.is_file() and p.resolve() not in recorded)
+        return tuple(dict.fromkeys(files))
 
-    def left_for_the_runtime(self) -> List[str]:
-        """What an older setup wrote without markers (U10): named, never touched (U4: say what is left)."""
-        recorded = tuple(Path(name) for name in load_span_records(self._state()))
-        # Only a wiring file that names REACHABLE and that no record covers is
-        # left: a Claude Code app holds no wiring (its hooks ship in the plugin),
-        # and until 2026-11-18 every such app was reported as left, so a complete
-        # uninstall exited 1 (INSTALLER-JOURNEY run 44406868226, J4).
-        left = [
-            f"REACHABLE wiring in {f} written before markers"
-            for w in self.wired_workspaces()
-            for f in unrecorded_workspace_wiring(Path(w), recorded)
-        ]
-        left.extend(
-            f"a REACHABLE MCP entry, if any, in {p} written before markers"
-            for p in self._rel("mcp_config_files")
-            if p.is_file() and p.resolve() not in recorded
-        )
-        return left
+
+def _agent_uninstall(run: "NoRuntimeUninstall", agent: str, *, preview: bool, home: Path) -> int:
+    """§16d D27 without a working program: no app records can be read, so this agent's pieces go,
+    and the machine's with the last plugin. The user reads the owner's lines; the rest is details."""
+    if agent not in run.layout["agents"]:
+        print(f"Reachable doesn't know the agent {agent!r}. Nothing was removed.", file=sys.stderr)
+        return EXIT_USAGE
+    name = run.layout["agents"][agent]["display_name"]
+    set_up = (run.reachable_home / "venv").exists()
+    try:
+        plugins, other_files = run.other_agents(agent)
+        machine = not plugins
+        steps = run.uninstall_steps(agent, machine=machine)
+        planned = [(step_name, step(False)) for step_name, step in steps]
+        left = run.left_for(agent, machine=machine)
+    except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(DIDNT_FINISH.replace("finish removing itself", "check what to remove") + " Nothing was removed.")
+        print(f"\n{DETAILS_HEADER}\n  - {type(exc).__name__}: {exc}")
+        return EXIT_NOT_DONE
+
+    def details(verb: str) -> None:
+        print(f"\n{DETAILS_HEADER}")
+        for note in run.record_notes():
+            print(f"  - {note}")
+        for _step, items in planned:
+            for item in items:
+                print(f"  - {verb} {item}")
+        for other, items in sorted(other_files.items()):
+            for item in items:
+                print(f"  - not touched ({run.layout['agents'][other]['display_name']}): {item}")
+        for item in left:
+            print(f"  - {item}")
+        for warning in run.warnings:
+            print(f"  - {warning}")
+
+    if preview:
+        for line in preview_lines(scope="agent", agent=name, set_up=set_up, machine=machine,
+                                  other_files=bool(other_files)):
+            print(line)
+        details("will remove")
+        return EXIT_DONE
+    run.warnings = []
+    for step_name, step in steps:
+        try:
+            step(True)
+        except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(DIDNT_FINISH)
+            print(f"\n{DETAILS_HEADER}\n  - stopped at '{step_name}': {type(exc).__name__}: {exc}")
+            return EXIT_NOT_DONE
+    audit = home / ".reachable-cache" / "audit-logs"
+    for line in done_lines(scope="agent", agent=name, machine=machine, left=len(left) + len(run.warnings),
+                           audit_kept=audit.is_dir()):
+        print(line)
+    details("removed")
+    return EXIT_DONE
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1285,59 +2235,37 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preview", action="store_true")
     mode.add_argument("--yes", action="store_true")
-    export = parser.add_mutually_exclusive_group()
-    export.add_argument("--export", metavar="PATH")
-    export.add_argument("--no-export", action="store_true")
+    parser.add_argument("--export", metavar="PATH")
+    parser.add_argument("--no-export", action="store_true")  # accepted: no export without the program
     parser.add_argument("--workspace")
+    # §16d D27: the in-agent command removes that agent's Reachable; the machine's shared parts
+    # only with the last plugin. Every agent at once is the terminal's `reachctl vibe uninstall --full`.
+    parser.add_argument("--agent", required=True)
+    # Without a working program no app record can be read, so every run is the agent's scope.
+    parser.add_argument("--everywhere", action="store_true")
     args = parser.parse_args(argv)
 
-    layout = json.loads((Path(__file__).resolve().parent / LAYOUT_FILE).read_text(encoding="utf-8"))
+    layout_path = Path(__file__).resolve().parent / LAYOUT_FILE
+    if not layout_path.is_file():
+        # Only the built plugin package carries the layout (write_marketplace_tree);
+        # a source checkout does not, and computing one here would be a guess.
+        print(
+            f"{LAYOUT_FILE} is not next to this script, so this is not a plugin package's "
+            "uninstaller. Nothing was removed. Uninstall with `reachable: uninstall` in the "
+            "agent, or `reachctl vibe uninstall --full --workspace <repo>` in a terminal "
+            "(`./reachctl` from a source checkout).",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    if args.export:
+        print("--export needs Reachable's program, which isn't working here. Nothing was removed.", file=sys.stderr)
+        return EXIT_USAGE
+    layout = json.loads(layout_path.read_text(encoding="utf-8"))
     home = Path.home()
     env = dict(os.environ)
     reachable_home = Path(env["REACHABLE_HOME"]).expanduser() if env.get("REACHABLE_HOME") else home / ".reachable"
     run = NoRuntimeUninstall(layout, home=home, reachable_home=reachable_home, env=env)
-    print(NO_RUNTIME_NOTE)
-    print("Export: nothing to export -- export needs the runtime, which is missing.")
-    if args.export:
-        print("--export needs the REACHABLE runtime, which is missing. Nothing was removed. "
-              "Run again with --no-export.", file=sys.stderr)
-        return EXIT_USAGE
-    if args.yes and not args.no_export:
-        print("Pass --no-export (export needs the runtime, which is missing). Nothing was removed.", file=sys.stderr)
-        return EXIT_USAGE
-    steps = run.steps()
-    try:
-        planned = [(name, step(False)) for name, step in steps]
-        left = run.left_for_the_runtime()
-    except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(f"Preview stopped, nothing was removed: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return EXIT_NOT_DONE
-    for name, items in planned:
-        for item in items:
-            print(f"  - {'will remove' if args.preview else 'removing'} [{name}] {item}")
-    for item in left:
-        print(f"  - left, needs the runtime: {item}")
-    for warning in run.warnings:
-        print(f"  - {warning}")
-    if args.preview:
-        print("Preview only. Nothing was removed.")
-        return EXIT_DONE
-    for name, step in steps:
-        try:
-            step(True)
-        except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            print(f"Uninstall stopped at '{name}'; REACHABLE is partly removed: {type(exc).__name__}: {exc}",
-                  file=sys.stderr)
-            return EXIT_NOT_DONE
-    for warning in run.warnings:
-        print(warning, file=sys.stderr)
-    if left or run.warnings:
-        print("REACHABLE is removed from this machine except what is listed as left or warned about above.",
-              file=sys.stderr)
-        return EXIT_NOT_DONE
-    print("REACHABLE is removed from this machine.")
-    return EXIT_DONE
-
+    return _agent_uninstall(run, args.agent, preview=args.preview, home=home)
 
 if __name__ == "__main__":
     raise SystemExit(main())

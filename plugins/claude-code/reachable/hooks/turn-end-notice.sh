@@ -1,19 +1,65 @@
 #!/usr/bin/env bash
 # Claude Code Stop, non-blocking (FAST-PATH-SKILLS-ENHANCEMENT §14.3 F6).
-# At the end of a turn in which the agent wrote code, shows the user ONE line: whether the skill was
+# At the end of a turn in which the agent wrote code, RECORDS one line: whether the skill was
 # invoked and which reference files were read, plus a warning when a dependency manifest changed and
-# dependency-hygiene.md was not requested (the PreToolUse hook sees the request, not whether the host allowed the read). It reads only the records of record-skill-use.sh, says it only
-# when it differs from the last line shown for this session, and never blocks (rule 64: an
-# observation, no transition reads it). Output is the host's `systemMessage` field.
+# dependency-hygiene.md was not requested (the PreToolUse hook sees the request, not whether the host allowed the read). It reads only the records of record-skill-use.sh, records it only
+# when it differs from the last line for this session, and never blocks (rule 64: an
+# observation, no transition reads it). Unified design §16c U6 (UX review 2026-11-20): it goes to
+# adherence.jsonl only, never the user's screen; a per-turn telemetry line was noise.
 set -uo pipefail
 
+HOOK_NAME=turn-end-notice.sh
 REACHABLE_HOME_DIR="${REACHABLE_HOME:-$HOME/.reachable}"
 LOG_DIR="${REACHABLE_STATE_DIR:-$REACHABLE_HOME_DIR}"
-command -v python3 >/dev/null 2>&1 || exit 0
-[ -r "$LOG_DIR/adherence.jsonl" ] || exit 0
+# Unified design §16i I3: before Reachable is installed (no venv) no hook writes anything, anywhere.
+[ -d "$REACHABLE_HOME_DIR/venv" ] || exit 0
+# Nothing recorded yet this install: nothing to sum up.
+[ -e "$LOG_DIR/adherence.jsonl" ] || exit 0
+INPUT="$(cat 2>/dev/null || true)"
 
-REACHABLE_HOOK_INPUT="$(cat 2>/dev/null || true)" \
-REACHABLE_HOOK_ADHERENCE="$LOG_DIR/adherence.jsonl" python3 - <<'PY' 2>/dev/null || true
+# Rule 56: a non-blocking hook that fails records `hook_degraded` (the error's type and message)
+# through the runtime and still exits 0; if even that fails, one line on stderr. Only after
+# install: the runtime it records through lives in the venv (§16i I3).
+_degraded() {  # reason
+  local py="$REACHABLE_HOME_DIR/venv/bin/python"
+  if [ -x "$py" ] && REACHABLE_HOOK_INPUT="$INPUT" "$py" -I -c '
+import json, os, sys
+from pathlib import Path
+from reach_agent.decisions import record_decision
+try:
+    p = json.loads(os.environ.get("REACHABLE_HOOK_INPUT") or "{}")
+except ValueError:
+    p = {}
+p = p if isinstance(p, dict) else {}
+roots = p.get("workspace_roots") if isinstance(p.get("workspace_roots"), list) else []
+ws = str((roots[0] if roots else None) or p.get("cwd") or os.getcwd())
+ok = record_decision(Path(ws), gate="hook_transport", outcome="hook_degraded", reason=sys.argv[1])
+sys.exit(0 if ok else 1)
+' "${1:0:400}" >/dev/null 2>&1; then
+    return 0
+  fi
+  printf "Reachable: %s failed and could not record it: %s\n" "$HOOK_NAME" "${1:0:400}" >&2
+}
+
+# Unified design §16h H3 (rev 5.8): in a folder setup never registered this hook does nothing.
+# Exit 3 from the check = not set up; any other failure (an unreadable registry) is recorded and the
+# hook goes on: "could not tell" never reads as "not set up".
+if [ -x "$REACHABLE_HOME_DIR/venv/bin/python" ]; then
+  set_up_rc=0
+  set_up_err="$(printf '%s' "$INPUT" | "$REACHABLE_HOME_DIR/venv/bin/python" -I -c 'import sys; from reach_agent.app_setting import set_up_for_hook_payload; sys.exit(0 if set_up_for_hook_payload(sys.stdin.read()) else 3)' 2>&1 >/dev/null)" || set_up_rc=$?
+  if [ "$set_up_rc" -eq 3 ]; then
+    exit 0
+  elif [ "$set_up_rc" -ne 0 ]; then
+    _degraded "$HOOK_NAME: set-up check exited $set_up_rc: ${set_up_err##*$'\n'}"
+  fi
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  _degraded "$HOOK_NAME: python3 not found; turn not summed up"
+  exit 0
+fi
+
+read -r -d '' RECORD_PY <<'PY'
 import json, os, time
 
 path = os.environ["REACHABLE_HOOK_ADHERENCE"]
@@ -51,6 +97,11 @@ with open(path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"event": "turn_notice", "text": line, "host": "claude-code", "session": session,
                          "cwd": str(p.get("cwd") or os.getcwd()),
                          "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, separators=(",", ":")) + "\n")
-print(json.dumps({"systemMessage": line}))
 PY
+# The record's failure is kept (its last stderr line: the exception's type and message).
+if ! err="$(REACHABLE_HOOK_INPUT="$INPUT" REACHABLE_HOOK_ADHERENCE="$LOG_DIR/adherence.jsonl" \
+            python3 -I -c "$RECORD_PY" 2>&1 >/dev/null)"; then
+  nl=$'\n'
+  _degraded "$HOOK_NAME: ${err##*"$nl"}"
+fi
 exit 0
