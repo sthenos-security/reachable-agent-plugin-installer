@@ -1,7 +1,7 @@
 ---
 name: setup
 description: "Run the Sthenos Security reachable setup command for this workspace. Use when the user types reachable: setup, reachable:setup, or asks to set up the reachable security plugin; do not treat reachable as a repository name."
-version: 1.0.0b289
+version: 1.0.0b290
 
 ---
 
@@ -110,4 +110,4 @@ the browser fails to open, do not claim a new connection was saved; report the
 failure and explain that a connection is optional for a basic scan. Offer support for opening the browser securely; only offer a
 host browser action if that host actually provides one.
 
-Version: 1.0.0b289
+Version: 1.0.0b290

@@ -320,7 +320,7 @@ fi
 # pipeline, it should just return saying this version is already installed." The build this
 # plugin belongs to (the local build's stamp, else the plugin's own version) against the
 # runtime's installed build. Same and healthy: nothing is stopped or reinstalled.
-reachable_wanted="1.0.0b289"
+reachable_wanted="1.0.0b290"
 if [ -f "$package_root/.reachable-runtime-build" ]; then
   reachable_wanted="$(tr -d '[:space:]' < "$package_root/.reachable-runtime-build")"
 fi
@@ -524,13 +524,13 @@ fi
 #
 # §16i I7 (2026-11-22): the runtime follows the plugin. install.sh runs with --update and this
 # plugin's --version, so updating the plugin and then typing `reachable: setup` is the upgrade.
-installer_url="${REACHABLE_INSTALLER_URL:-https://github.com/sthenos-security/reach-dist/releases/download/v1.0.0b289/install.sh}"
+installer_url="${REACHABLE_INSTALLER_URL:-https://github.com/sthenos-security/reach-dist/releases/download/v1.0.0b290/install.sh}"
 release_manifest_url="${REACHABLE_RELEASE_MANIFEST_URL:-https://sthenosec.com/download/manifest.json}"
 installer_sha384="3dceb9724769e26a802773b09205283d2dd1941a921f52db69c3e8abb2e13394d3c878b6f3ef7ad281b308a528f342ac"
 verify_plugin_installer="${REACHABLE_VERIFY_PLUGIN_INSTALLER:-1}"
 # §16i I7: setup installs the release this plugin belongs to, never a newer one, so the plugin and
 # the runtime are always one build (a newer runtime under an older plugin gives no verdict).
-release_selector="${REACHABLE_RELEASE_SELECTOR:-1.0.0b289}"
+release_selector="${REACHABLE_RELEASE_SELECTOR:-1.0.0b290}"
 local_wheel="${REACHABLE_LOCAL_WHEEL:-}"
 # A local build's package names its own wheel and installer (scripts/build-local-plugin-install.sh).
 # They win over the shell: a terminal that sourced an older build's env.sh pointed setup at a
@@ -827,7 +827,7 @@ elif [ -z "${REACHABLE_REACHCTL_BIN:-}" ] && [ -x "$reachable_home/venv/bin/reac
   fi
 fi
 if [ -n "$bootstrap_bin" ]; then
-  exec "$bootstrap_bin" setup --agent codex --workspace "$workspace" --installer-url "$installer_url" --release "$release_selector" $bootstrap_install_args --package-version 1.0.0b289 --consent automatic
+  exec "$bootstrap_bin" setup --agent codex --workspace "$workspace" --installer-url "$installer_url" --release "$release_selector" $bootstrap_install_args --package-version 1.0.0b290 --consent automatic
 fi
 # The normal path uses reachable-plugin-bootstrap, which install.sh provides.
 # No fallback: a missing bootstrap is a failed install, not an opportunity to

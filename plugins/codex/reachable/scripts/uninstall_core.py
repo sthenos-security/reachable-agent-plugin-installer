@@ -1096,41 +1096,85 @@ class SpanEdited(ManagedBlockConflict):
 #: What `cut_spans` found for one file.
 SPANS_REMOVED, SPANS_GONE, FILE_IS_OURS = "removed", "gone", "ours"
 
+#: What a refused edit tells the user to do (design D27 amendment, 2026-11-26): the file is left as it is.
+SPAN_EDITED_REMEDY = "remove the REACHABLE entry from that file by hand, then run `reachable: setup` again"
 
-def cut_spans(text: str, record: Dict[str, Any], *, path: Path) -> Tuple[str, str]:
+#: The one table the Codex CLI itself adds when it enables our plugin (b289 codex upgrade, CI run 45873489425).
+#: Its TOML editor places it inside our markers; it is the host's, never ours. Exactly this header and its
+#: `key = value` lines: any other table inside the markers is still an edit (design rules 75 and 80).
+HOST_PLUGIN_TABLE_HEADER = '[plugins."reachable@personal"]'
+_HOST_KEY = r"""[ \t]*(?:[A-Za-z0-9_-]+|"[^"\n]*"|'[^'\n]*')[ \t]*=[^\n]*\n"""
+#: The table, with the one blank line the host's editor puts before it when there is one.
+_HOST_PLUGIN_TABLE = re.compile(r"(?:(?<=\n)\n)?" + re.escape(HOST_PLUGIN_TABLE_HEADER) + r"[ \t]*(?:#[^\n]*)?\n(?:" + _HOST_KEY + r")*")
+
+
+def cut_spans(text: str, record: Dict[str, Any], *, path: Path, hoist: Optional[List[str]] = None) -> Tuple[str, str]:
     """(`text` without our recorded spans, outcome).
 
     Each span is found at its anchor and must hash to the recorded digest.
     An anchor present with no matching span raises SpanEdited: the user edited
     inside the markers, and nothing in the file is removed. A file recorded as
     ours whole is FILE_IS_OURS only when its digest matches.
+
+    One exception, TOML only: the host's own plugin table (HOST_PLUGIN_TABLE_HEADER and its
+    keys) may sit inside the markers; it is taken out before the digest is compared and is
+    never ours. Whatever else differs still raises SpanEdited. Where it goes:
+    - `hoist` is None (uninstall): our span is removed and the table is left where it was;
+    - `hoist` is a list (setup's rewrite): the table is removed from the file, in the span
+      or right after it, and appended to `hoist` so the caller writes it back after the new END.
     """
     if record.get("owned"):
         if span_digest(text) != record["rest_sha256"]:
             raise SpanEdited(f"{path}: the REACHABLE file was edited after setup wrote it")
         return "", FILE_IS_OURS
-    taken: List[Tuple[int, int]] = []
+    toml = record["syntax"] == "toml"
+    #: start -> (end, table inside the span or None, table right after it or None)
+    taken: Dict[int, Tuple[int, Optional[str], Optional[str]]] = {}
     for span in record["spans"]:
         anchor, offset, length = span["anchor"], int(span["offset"]), int(span["length"])
         hit: Optional[int] = None
+        inside: Optional[str] = None
         anchor_seen = False
         at = text.find(anchor)
         while at != -1:
             anchor_seen = True
             start = at - offset
-            overlaps = any(start < end and s < start + length for s, end in taken)
-            if start >= 0 and not overlaps and span_digest(text[start : start + length]) == span["sha256"]:
-                hit = start
-                break
+            overlaps = any(start < end and s < start + length for s, (end, _i, _a) in taken.items())
+            if start >= 0 and not overlaps:
+                if span_digest(text[start : start + length]) == span["sha256"]:
+                    hit = start
+                    break
+                if toml:
+                    found = _HOST_PLUGIN_TABLE.search(text, start)
+                    if found is not None and found.start() < start + length:
+                        table = found.group()
+                        stripped = text[start : found.start()] + text[found.end() : start + length + len(table)]
+                        if span_digest(stripped) == span["sha256"]:
+                            hit, inside = start, table
+                            break
             at = text.find(anchor, at + 1)
-        if hit is not None:
-            taken.append((hit, hit + length))
-        elif anchor_seen:
-            raise SpanEdited(f"{path}: the REACHABLE entry was edited after setup wrote it")
+        if hit is None:
+            if anchor_seen:
+                raise SpanEdited(f"{path}: the REACHABLE entry was edited after setup wrote it; {SPAN_EDITED_REMEDY}")
+            continue
+        end = hit + length + (len(inside) if inside else 0)
+        after = _HOST_PLUGIN_TABLE.match(text, end) if toml and inside is None else None
+        taken[hit] = (end, inside, after.group() if after else None)
     if not taken:
         return text, SPANS_GONE
-    for start, end in sorted(taken, reverse=True):
-        text = text[:start] + text[end:]
+    for start in sorted(taken, reverse=True):
+        end, inside, after = taken[start]
+        host = inside if inside is not None else after
+        kept = ""
+        if host is not None:
+            table = host.lstrip("\n")
+            if hoist is not None:
+                hoist.append(table)
+            elif inside is not None:
+                kept = table
+        # Setup's rewrite also removes a host table that sits right after END (it is written back after the new END).
+        cut_to = end + (len(after) if after is not None and hoist is not None else 0)
+        text = text[:start] + kept + text[cut_to:]
         if record["syntax"] == "json":
             text = _drop_comma_left_for_us(text, start)
     if record["syntax"] == "json" and text.strip():
@@ -1139,7 +1183,7 @@ def cut_spans(text: str, record: Dict[str, Any], *, path: Path) -> Tuple[str, st
         except ValueError as exc:
             # The user edited next to our line (a comma after it, say): cutting
             # it would leave a file their host cannot read.
-            raise SpanEdited(f"{path}: removing the REACHABLE entry would leave invalid JSON ({exc})") from exc
+            raise SpanEdited(f"{path}: removing the REACHABLE entry would leave invalid JSON ({exc}); {SPAN_EDITED_REMEDY}") from exc
     return text, SPANS_REMOVED
 
 
@@ -1202,7 +1246,7 @@ def remove_marked_entries(
             try:
                 rest, outcome = cut_spans(text, record, path=path)
             except SpanEdited as exc:
-                warnings.append(f"warning: {exc}; left unchanged, remove it by hand")
+                warnings.append(f"warning: {exc}; left unchanged")
                 continue
             done.append(name)
             if outcome == SPANS_GONE:
