@@ -7,7 +7,10 @@
       "cursor",
       "goose",
       "opencode",
-      "devin"
+      "devin",
+      "cline",
+      "kilo",
+      "copilot"
     ],
     "copyright": "Copyright (c) 2026 Sthenos Security, Inc. All rights reserved.",
     "entrypoints": {
@@ -57,11 +60,11 @@
     },
     "publisher": "Sthenos Security, Inc.",
     "schema_version": 1,
-    "version": "1.0.0b290"
+    "version": "1.0.0rc2"
   },
-  "content_hash": "3c4e2c310e765402a6cce0d84cf451ca5e7566048a04b6b28c9e9673ad897c54",
+  "content_hash": "53346a8050ec9a946d7daec044c1ac1a22b0c3d3f1f3f99200561e60615462b2",
   "content_manifest": "reachable-skill-manifest.json",
   "package": "reachable-codex-adapter",
   "schema_version": 1,
-  "version": "1.0.0b290"
+  "version": "1.0.0rc2"
 }

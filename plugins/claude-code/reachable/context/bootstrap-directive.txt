@@ -54,7 +54,7 @@ When generating or modifying source code:
 10. Never run reachctl, reachable or python -m reachable yourself, and don't look
     for their options, and never hand the user one; use the reachable: commands
     (a request for a scan, in any words, asks Reachable's daemon; never offer
-    "scan now" as a command; keys and ON/OFF are on `reachable: settings`)
+    "scan now" as a command; keys are on `reachable: settings`; fix, scan, off are typed)
     (`reachable-cli-boundary`).
     The `reachable: uninstall` skill uses only its packaged wrapper after the
     user's export choice and explicit confirmation.

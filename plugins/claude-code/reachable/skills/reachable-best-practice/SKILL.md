@@ -60,6 +60,9 @@ There is no Rust reference in V1 that implies remediate support.
 - Identify what the current code already protects and keep it intact.
 - **Never weaken a security control** to make code, a test, a type check, or a build pass.
   If you cannot proceed without removing a control, stop and say so.
+- **Create a new app in the current folder.** When the folder you work in holds no project yet (no `.git`, no
+  manifest), scaffold into it (`npx create-next-app .`, `cargo init`, `git init` here), never into a new subfolder:
+  Reachable checks and fixes the folder your agent was opened in, not folders below it.
 
 ## Step 3 — Write it secure by default
 

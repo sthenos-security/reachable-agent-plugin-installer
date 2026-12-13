@@ -8,6 +8,36 @@
 # adherence.jsonl only, never the user's screen; a per-turn telemetry line was noise.
 set -uo pipefail
 
+reachable_setup_replacing() {
+  reachable_sr="$1/setup-running"
+  if [ ! -d "$reachable_sr" ] || [ -f "$reachable_sr/exit" ]; then return 1; fi
+  reachable_sr_pid="$(cat "$reachable_sr/pid" 2>/dev/null || true)"
+  if [ -n "$reachable_sr_pid" ]; then
+    if kill -0 "$reachable_sr_pid" 2>/dev/null; then
+      # A pid reused by another process after a restart is not setup: setup's command line names its folder. Read
+      # whole (no pipe), so a caller's `pipefail` cannot misread it.
+      command -v ps >/dev/null 2>&1 || return 0
+      reachable_sr_cmd="$(ps -ww -p "$reachable_sr_pid" -o command= 2>/dev/null || true)"
+      case "$reachable_sr_cmd" in *"$reachable_sr"*) return 0 ;; esac
+    fi
+    echo "Reachable: setup (process $reachable_sr_pid) stopped before it finished; its checks run again. Type \`reachable: setup\` to finish it." >&2
+    return 1
+  fi
+  reachable_sr_at="$(cat "$reachable_sr/started_at" 2>/dev/null || true)"
+  case "$reachable_sr_at" in ''|*[!0-9]*) reachable_sr_at=0 ;; esac
+  if [ $(( $(date +%s) - reachable_sr_at )) -lt 60 ]; then return 0; fi
+  echo "Reachable: setup started but never ran; its checks run again. Type \`reachable: setup\` to finish it." >&2
+  return 1
+}
+reachable_setup_skipped() {
+  printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$PWD" >> "$1/setup-running/hooks-skipped.log" \
+    || echo "Reachable could not record a check skipped during setup ($2) in $1/setup-running" >&2
+}
+if reachable_setup_replacing "${REACHABLE_HOME:-$HOME/.reachable}"; then
+  reachable_setup_skipped "${REACHABLE_HOME:-$HOME/.reachable}" "$(basename "$0")"
+  exit 0
+fi
+
 HOOK_NAME=turn-end-notice.sh
 REACHABLE_HOME_DIR="${REACHABLE_HOME:-$HOME/.reachable}"
 LOG_DIR="${REACHABLE_STATE_DIR:-$REACHABLE_HOME_DIR}"
@@ -21,21 +51,9 @@ INPUT="$(cat 2>/dev/null || true)"
 # through the runtime and still exits 0; if even that fails, one line on stderr. Only after
 # install: the runtime it records through lives in the venv (§16i I3).
 _degraded() {  # reason
-  local py="$REACHABLE_HOME_DIR/venv/bin/python"
-  if [ -x "$py" ] && REACHABLE_HOOK_INPUT="$INPUT" "$py" -I -c '
-import json, os, sys
-from pathlib import Path
-from reach_agent.decisions import record_decision
-try:
-    p = json.loads(os.environ.get("REACHABLE_HOOK_INPUT") or "{}")
-except ValueError:
-    p = {}
-p = p if isinstance(p, dict) else {}
-roots = p.get("workspace_roots") if isinstance(p.get("workspace_roots"), list) else []
-ws = str((roots[0] if roots else None) or p.get("cwd") or os.getcwd())
-ok = record_decision(Path(ws), gate="hook_transport", outcome="hook_degraded", reason=sys.argv[1])
-sys.exit(0 if ok else 1)
-' "${1:0:400}" >/dev/null 2>&1; then
+  # Rule 57: only the pinned launcher (`reachctl`) talks to the daemon; an inline interpreter is refused.
+  local rc="$REACHABLE_HOME_DIR/venv/bin/reachctl"
+  if [ -x "$rc" ] && printf '%s' "$INPUT" | "$rc" hook-check --degraded "--reason=${1:0:400}" >/dev/null 2>&1; then
     return 0
   fi
   printf "Reachable: %s failed and could not record it: %s\n" "$HOOK_NAME" "${1:0:400}" >&2

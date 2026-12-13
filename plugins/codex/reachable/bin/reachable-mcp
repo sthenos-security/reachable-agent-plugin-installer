@@ -5,35 +5,19 @@ set -eu
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 package_root="$(dirname "$script_dir")"
 
-# Resolve the runtime the same way setup.sh does. PATH alone is not enough:
-# the runtime installs to $HOME/.reachable/venv/bin, which is NOT on PATH by
-# default, so a PATH-only check would re-run setup on EVERY MCP spawn on a
-# machine that is already correctly installed.
+# The runtime installs to $HOME/.reachable/venv/bin, which is NOT on PATH by default; its MCP launcher sits
+# in the same folder as the reachctl binary (setup writes it), so it is found by path, never through PATH.
 reachable_home="${REACHABLE_HOME:-$HOME/.reachable}"
-resolve_reachctl() {
-    if [ -n "${REACHABLE_REACHCTL_BIN:-}" ] && [ -x "${REACHABLE_REACHCTL_BIN}" ]; then
-        reachctl_bin="${REACHABLE_REACHCTL_BIN}"
-        return 0
-    fi
-    if command -v reachctl >/dev/null 2>&1; then
-        reachctl_bin="$(command -v reachctl)"
-        return 0
-    fi
-    if [ -x "$reachable_home/venv/bin/reachctl" ]; then
-        reachctl_bin="$reachable_home/venv/bin/reachctl"
-        return 0
-    fi
-    return 1
-}
 
-if resolve_reachctl; then
-    exec "$reachctl_bin" vibe mcp serve "$@"
+# With a runtime: hand over to Reachable's one MCP launcher beside it (§16i I2's second exception, Al
+# 2026-11-29). That launcher keeps the server as its child, so the CLI guard sees it among the parents.
+if [ -x "$reachable_home/venv/bin/reachable-mcp" ]; then
+    exec "$reachable_home/venv/bin/reachable-mcp" "$@"
 fi
 
 # No runtime. Answer the host now (MCP-NATIVE-BOOTSTRAP.md §5.1) and install
-# nothing: installing needs the user's answer to the one setup question, asked
-# in chat by `reachable: setup` (REACHABLE-PLUGIN-UNIFIED-DESIGN.md §6.1). A
-# background setup run has no one to answer it and stops at the question.
+# nothing: an install starts only when the user types `reachable: setup` in the
+# app's folder (REACHABLE-PLUGIN-NEXT-DESIGN §1, §S5: the folder decides which app).
 # Nothing is written under $HOME either: a ~/.reachable made here would look
 # like a half install to setup and uninstall.
 echo "reachable: runtime not installed; say 'reachable: setup' in the agent to install it" >&2
@@ -48,7 +32,7 @@ import json
 import os
 import sys
 
-TEXT = "REACHABLE is not installed on this machine yet. To install it, the user says: reachable: setup. Setup asks one question in this chat before anything is installed."
+TEXT = "REACHABLE is not installed on this machine yet. To install it, the user types reachable: setup in the folder of the app. Setup installs Reachable and opens its Settings page; nothing scans until the user clicks Save and start there."
 TOOL = {
     "name": "reachable_install_status",
     "description": "REACHABLE is not installed yet. Says how to install it: reachable: setup.",
@@ -58,19 +42,47 @@ SUPPORTED_PROTOCOL = "2025-06-18"
 #: §16g G7: the host keeps this server for the whole session; each call looks at the disk again.
 HOME = sys.argv[1]
 SETUP_RUNNING = os.path.join(HOME, "setup-running")
-STILL_CONFIGURING = "Please wait, still configuring Reachable (started {started})."  # D28
-INSTALLED_NOT_ACTIVE = (  # §9.1 NOT_ACTIVE
-    "Reachable is installed but not active in this coding session — "
-    "restart your coding agent in this workspace."
-)
+STILL_CONFIGURING = "Please wait, still installing Reachable (started {started})."  # background_setup.STILL_CONFIGURING
+INSTALLED_NOT_ACTIVE = "Reachable is installed but is not active in this chat. Start a new chat in this app; if Reachable isn'"'"'t set up for it yet, type `reachable: setup` there."
+from datetime import datetime, timezone
+
+def setup_when(stamp):
+    if not stamp:
+        return ""
+    local = datetime.fromtimestamp(int(stamp), tz=timezone.utc).astimezone()
+    today = datetime.now().astimezone().date()
+    clock = local.strftime("%-I:%M %p %Z")
+    if local.date() == today:
+        return "Today, " + clock
+    if (today - local.date()).days == 1:
+        return "Yesterday, " + clock
+    year = " " + str(local.year) if local.year != today.year else ""
+    return local.strftime("%b") + " " + str(local.day) + year + ", " + clock
+
+
+
+def setup_alive():
+    # An interrupted setup (its process gone, no exit code) is not "still installing" (background_setup.replacing_shell).
+    if os.path.isfile(os.path.join(SETUP_RUNNING, "exit")):
+        return False
+    try:
+        with open(os.path.join(SETUP_RUNNING, "pid")) as handle:
+            os.kill(int(handle.read().strip()), 0)
+    except FileNotFoundError:
+        return False
+    except ProcessLookupError:
+        sys.stderr.write("reachable: setup'"'"'s process is gone with no exit code: setup was interrupted" + chr(10))
+        return False
+    except ValueError as exc:
+        sys.stderr.write("reachable: setup'"'"'s pid file is unreadable: " + str(exc) + chr(10))
+        return False
+    return True
 
 
 def current_text():
-    running = os.path.isfile(os.path.join(SETUP_RUNNING, "pid")) and not os.path.isfile(
-        os.path.join(SETUP_RUNNING, "exit"))
-    if running:
-        with open(os.path.join(SETUP_RUNNING, "started")) as handle:
-            return STILL_CONFIGURING.format(started=handle.read().strip())
+    if setup_alive():
+        with open(os.path.join(SETUP_RUNNING, "started_at")) as handle:
+            return STILL_CONFIGURING.format(started=setup_when(handle.read().strip()))
     if os.access(os.path.join(HOME, "venv", "bin", "reachctl"), os.X_OK):
         return INSTALLED_NOT_ACTIVE
     return TEXT

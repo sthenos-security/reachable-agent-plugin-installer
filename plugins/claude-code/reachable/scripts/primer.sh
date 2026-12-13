@@ -24,19 +24,21 @@ opt-in.
 CONFIGURATION
 -------------
 
-Use reachable: settings to open the local Settings page for:
+Use reachable: settings to open the local Reachable page. It has two tabs:
 
-- REACHABLE API token
-- GitHub token for source and PR context
-- AI provider keys for better reachability and remediation quality
-- scanner controls
-- remediation policy (workspace enable/disable, signal families / vibe-remediation-signals, CI/CD workflow remediate lane)
+- Control: Fix · Scan · Off and Save and start
+- Settings: the keys (REACHABLE API token, GitHub token for source and PR
+  context, AI provider keys for better reachability and remediation quality),
+  what was shared, blocked attempts and the local model
+
+Remediation policy (workspace enable/disable, signal families /
+vibe-remediation-signals, CI/CD workflow remediate lane) is set there too.
 
 Local plugin remediate policy is vibe-coding consent on this workspace. CI
 auto-remediate + Pages is the pipeline product loop. Deep remediate (noise
 boundary) is a per-run opt-in, not a Settings switch.
 
-Do not paste secrets into agent chat. The Settings tab stores credentials through
+Do not paste secrets into agent chat. The page's Settings tab stores credentials through
 the local runtime and returns only redacted status to the agent. Settings require
 an installed runtime and a working browser opener; they cannot approve the
 initial install. If opening fails, report the failure rather than claiming the
@@ -52,9 +54,8 @@ AGENT COMMANDS
 - reachable: settings
 - reachable: uninstall
 
-To turn Reachable ON, open `reachable: settings` and use the ON/OFF switch.
-No scan is started by that change; remediation applies on the next eligible
-agent event or explicit remediation run.
+To choose what Reachable does, type `reachable: fix`, `reachable: scan` or
+`reachable: off`. Choosing fix or scan requests a scan; off scans nothing.
 
 reachable: uninstall runs inside this agent. It previews full removal, asks
 whether to export history and settings and asks for your confirmation, then
@@ -64,18 +65,18 @@ the agent afterwards to release the MCP process in this session.
 MCP TOOLS
 ---------
 
-- vibe.get_posture
-- vibe.list_sessions
-- vibe.get_summary
-- vibe.get_findings
-- vibe.get_status
-- vibe.get_remediation_status
-- vibe.get_compliance
-- vibe.get_remediation_audit
-- vibe.get_artifact_trust_status
-- vibe.open_config
-- vibe.doctor
-- vibe.get_help
+- vibe_get_posture
+- vibe_list_sessions
+- vibe_get_summary
+- vibe_get_findings
+- vibe_get_status
+- vibe_get_remediation_status
+- vibe_get_compliance
+- vibe_get_remediation_audit
+- vibe_get_artifact_trust_status
+- vibe_open_config
+- vibe_doctor
+- vibe_get_help
 
 TERMINAL SUPPORT REFERENCES
 ---------------------------

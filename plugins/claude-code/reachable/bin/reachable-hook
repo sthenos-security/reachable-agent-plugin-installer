@@ -2,6 +2,81 @@
 set -u
 event="${1:?usage: reachable-hook <event>}"
 reachable_home="${REACHABLE_HOME:-$HOME/.reachable}"
+# FIX-CAMPAIGN v2.25: this package's root, for hosts that set no CLAUDE_PLUGIN_ROOT (Cursor's user-level hooks.json,
+# the Grok CLI's hook file): `hook-check` names this launcher in the wait request (`reachctl._own_plugin_root`).
+REACHABLE_PLUGIN_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export REACHABLE_PLUGIN_ROOT
+reachable_setup_replacing() {
+  reachable_sr="$1/setup-running"
+  if [ ! -d "$reachable_sr" ] || [ -f "$reachable_sr/exit" ]; then return 1; fi
+  reachable_sr_pid="$(cat "$reachable_sr/pid" 2>/dev/null || true)"
+  if [ -n "$reachable_sr_pid" ]; then
+    if kill -0 "$reachable_sr_pid" 2>/dev/null; then
+      # A pid reused by another process after a restart is not setup: setup's command line names its folder. Read
+      # whole (no pipe), so a caller's `pipefail` cannot misread it.
+      command -v ps >/dev/null 2>&1 || return 0
+      reachable_sr_cmd="$(ps -ww -p "$reachable_sr_pid" -o command= 2>/dev/null || true)"
+      case "$reachable_sr_cmd" in *"$reachable_sr"*) return 0 ;; esac
+    fi
+    echo "Reachable: setup (process $reachable_sr_pid) stopped before it finished; its checks run again. Type \`reachable: setup\` to finish it." >&2
+    return 1
+  fi
+  reachable_sr_at="$(cat "$reachable_sr/started_at" 2>/dev/null || true)"
+  case "$reachable_sr_at" in ''|*[!0-9]*) reachable_sr_at=0 ;; esac
+  if [ $(( $(date +%s) - reachable_sr_at )) -lt 60 ]; then return 0; fi
+  echo "Reachable: setup started but never ran; its checks run again. Type \`reachable: setup\` to finish it." >&2
+  return 1
+}
+reachable_setup_skipped() {
+  printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$PWD" >> "$1/setup-running/hooks-skipped.log" \
+    || echo "Reachable could not record a check skipped during setup ($2) in $1/setup-running" >&2
+}
+reachable_spool_raw() {
+  reachable_sp="$1/hook-spool"
+  reachable_sp_raw="$reachable_sp/raw"
+  case "$2.$3" in *[!a-z_.-]*|.*|*.) echo "Reachable: no event kept while setup runs: bad event or tool name ($2 $3)" >&2; cat >/dev/null; return 1 ;; esac
+  if ! (umask 077 && mkdir -p "$reachable_sp_raw"); then
+    echo "Reachable: could not keep a $2 event while setup runs: $reachable_sp_raw cannot be created" >&2
+    cat >/dev/null
+    return 1
+  fi
+  reachable_sp_n=0
+  for reachable_sp_f in "$reachable_sp"/*.json "$reachable_sp_raw"/*.raw; do
+    if [ -e "$reachable_sp_f" ]; then reachable_sp_n=$((reachable_sp_n + 1)); fi
+  done
+  if [ "$reachable_sp_n" -ge 2000 ]; then
+    (umask 077 && : > "$reachable_sp/full") || echo "Reachable: could not record a dropped event in $reachable_sp/full" >&2
+    echo "Reachable: its spool is full (2000 events); a $2 event was not kept" >&2
+    cat >/dev/null
+    return 1
+  fi
+  reachable_sp_rand="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  case "$reachable_sp_rand" in
+    ????????????????) ;;
+    *) echo "Reachable: could not keep a $2 event while setup runs: /dev/urandom gave no name" >&2; cat >/dev/null; return 1 ;;
+  esac
+  reachable_sp_name="$(date +%s).$2.$3.$reachable_sp_rand.raw"
+  reachable_sp_tmp="$reachable_sp_raw/.$reachable_sp_name.tmp"
+  if (umask 077 && { printf '%s\n%s\n' 'reachable-raw-hook 1' "$PWD"; cat; } > "$reachable_sp_tmp") \
+      && mv "$reachable_sp_tmp" "$reachable_sp_raw/$reachable_sp_name"; then
+    return 0
+  fi
+  rm -f "$reachable_sp_tmp"
+  echo "Reachable: could not keep a $2 event while setup runs: $reachable_sp_raw is not writable" >&2
+  return 1
+}
+reachable_setup_tell_updating() {
+  # A first install is not an update: only setup's `updating_to` says it is one.
+  [ -s "$1/setup-running/updating_to" ] || return 0
+  reachable_tu_chat="$(printf '%s' "$2" | sed -nE 's/.*"session_id"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n 1)"
+  [ -n "$reachable_tu_chat" ] || reachable_tu_chat="$PWD"
+  reachable_tu_mark="$1/setup-running/told-$(printf '%s' "$reachable_tu_chat" | cksum | cut -d ' ' -f 1)"
+  if (umask 077 && set -C && : > "$reachable_tu_mark") 2>/dev/null; then
+    printf '%s\n' 'Reachable is updating; scans pause and resume by themselves.'
+  elif [ ! -e "$reachable_tu_mark" ]; then
+    echo "Reachable: could not mark the updating line as said in $1/setup-running; not said" >&2
+  fi
+}
 reachctl_bin=""
 if [ -n "${REACHABLE_REACHCTL_BIN:-}" ] && [ -x "${REACHABLE_REACHCTL_BIN}" ]; then
     reachctl_bin="${REACHABLE_REACHCTL_BIN}"
@@ -10,26 +85,95 @@ elif [ -x "$reachable_home/venv/bin/reachctl" ]; then
 elif command -v reachctl >/dev/null 2>&1; then
     reachctl_bin="$(command -v reachctl)"
 fi
+if [ "$event" = "inject_directive" ]; then
+    # v4 rule 32, unified §16i I2: the Gate 1 directive hook runs under this launcher, never registered on its own, so
+    # the `reachctl vibe warm` it starts has the launcher among its parents. Not exec: this launcher stays its parent.
+    # The script handles a runtime being replaced or missing itself; its stdin is the host's event.
+    payload="$(cat)"
+    printf '%s\n' "$payload" | "$(cd "$(dirname "$0")/.." && pwd)/hooks/inject-directive.sh"
+    rc=$?
+    # FIX-CAMPAIGN-DATABASE-AND-WAKE §L.1: this is the host's SessionStart, so it also reports session_start (the
+    # claim, PND M3 rule 2; the session's row and K.3, §H stage 5). Report-only: what hook-check prints is not the
+    # host's context, so the directive script's output stays the only text. Not while setup replaces the runtime.
+    if [ -n "$reachctl_bin" ] && ! reachable_setup_replacing "$reachable_home"; then
+        printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event=session_start >/dev/null
+    fi
+    exit $rc
+fi
 if [ "$event" = "pre_submit_prompt" ]; then
     payload="$(cat)"
     scripts_dir="$(cd "$(dirname "$0")/../scripts" && pwd)"
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '%s\n' '{"systemMessage":"Reachable needs python3 to read reachable: commands, and none was found."}'
-        exit 0
+        # Tracker C-7, §16h H3: only a typed `reachable:` line hears that python3 is missing; any other
+        # message goes on as "not a command", so a folder that is not set up hears nothing.
+        typed="$(printf '%s' "$payload" | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable:|\/reachable).*/\1/p')"
+        if [ -n "$typed" ]; then
+            printf '%s\n' '{"systemMessage":"Reachable needs python3 to read reachable: commands, and none was found."}'
+            exit 0
+        fi
+        if reachable_setup_replacing "$reachable_home"; then reachable_setup_tell_updating "$reachable_home" "$payload"; exit 0; fi
+        [ -n "$reachctl_bin" ] || exit 0
+        printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
+        exit $?
     fi
     answer="$(printf '%s' "$payload" | python3 -I "$scripts_dir/prompt_command.py" claude-code 120)"
     rc=$?
     if [ "$rc" -eq 0 ]; then printf '%s\n' "$answer"; exit 0; fi
     if [ "$rc" -ne 3 ]; then
-        printf '%s\n' "{\"systemMessage\":\"Reachable could not read this message as a command (exit $rc).\"}"
+        # Tracker C-6: a crash is not "not a command": the typed line is blocked, never handed to the
+        # agent as the user's message (`reachable: continue` would read as "go on" to it).
+        printf '%s\n' "{\"decision\":\"block\",\"reason\":\"Reachable could not read this message as a command (exit $rc), so it was not sent to your agent.\"}"
+        exit 0
+    fi
+    if reachable_setup_replacing "$reachable_home"; then reachable_setup_tell_updating "$reachable_home" "$payload"; exit 0; fi
+    [ -n "$reachctl_bin" ] || exit 0
+    printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
+    exit $?
+fi
+if [ "$event" = "wait_scan" ]; then
+    # Unified §5.0 T3: the agent starts this in the background; it exits when Reachable hands it something. Right
+    # after `reachable: setup` the runtime may still be installing or replacing: wait for setup to end and for a
+    # runtime whose wait is a client of the daemon (`scan_waiter.LAUNCHER_PROBE`). REACHABLE-PLUGIN-NEXT-DESIGN N31:
+    # the wait ends only with a hand-over, a takeover, an uninstall, or the chat's host process being gone, because on
+    # Claude Code any ended background command starts a turn. So no time limit here: before the wait client runs,
+    # an uninstall (the home is gone) or a gone host (this launcher's parent) ends it with nothing printed
+    # (`scan_waiter.SESSION_ENDED`, `wait_client`: nobody reads it).
+    host_pid=$PPID
+    while :; do
+        if [ ! -d "$reachable_home" ] || ! kill -0 "$host_pid" 2>/dev/null; then
+            exit 0
+        fi
+        if ! reachable_setup_replacing "$reachable_home"; then
+            bin="${REACHABLE_REACHCTL_BIN:-$reachable_home/venv/bin/reachctl}"
+            # Only look, never run: an older runtime's wait would wait and hand the issues to /dev/null (owner's
+            # install test 2026-11-28). The runtime has the wait client when its module says so.
+            if [ -x "$bin" ] && "$(dirname "$bin")/python" -I -c "import reach_agent.scan_waiter as w; raise SystemExit(0 if getattr(w, 'LAUNCHER_PROBE', 0) >= 6 else 1)" >/dev/null 2>&1; then
+                # REACHABLE-PLUGIN-NEXT-DESIGN §A8.6 (B3): `reachctl vibe wait-scan` sends `wait.block` and blocks until the
+                # daemon answers; across a daemon restart or an update it starts the daemon and asks again (N31,
+                # Option B), so it exits only with the daemon's answer. Not exec: this launcher stays the wait's
+                # parent (owner's install test 2026-11-28).
+                # PND N31 "one host process, many chats": the plugin may name the chat's session as the second
+                # argument (`reachable-hook wait_scan <session>`); the daemon matches the wait by it.
+                "$bin" vibe wait-scan --agent=claude_code ${2:+"--session=$2"}
+                code=$?
+                # C7: a wait that died is a crash, and this turn says so.
+                [ "$code" -eq 0 ] || echo "Reachable's background wait stopped unexpectedly (exit $code). Nothing to do now."
+                exit "$code"
+            fi
+        fi
+        sleep 5
+    done
+fi
+if [ "$event" != "pre_tool_use" ]; then
+    # Field case 2026-12-01: while setup replaces the runtime, a turn end ran the half-replaced runtime and the chat
+    # showed "Stop hook failed ... No module named 'reachable.core'". N44: these events (turn end, edits, session
+    # start) are kept raw, with no runtime, and the new daemon turns them into events before it takes new ones
+    # (`hook_spool.raw_spool_shell`). Before the runtime check: the runtime may be gone mid-install.
+    if reachable_setup_replacing "$reachable_home"; then
+        reachable_spool_raw "$reachable_home" "$event" claude-code
         exit 0
     fi
     [ -n "$reachctl_bin" ] || exit 0
-    printf '%s\n' "$payload" | exec "$reachctl_bin" hook-check --tool=claude-code --event="$event"
-fi
-if [ "$event" != "pre_tool_use" ]; then
-    [ -n "$reachctl_bin" ] || exit 0
-    exec "$reachctl_bin" hook-check --tool=claude-code --event="$event"
 fi
 payload="$(cat)"
 allow() {
@@ -37,6 +181,13 @@ allow() {
     case "$payload" in *'"cursor_version"'*) printf '%s\n' '{"permission":"allow"}' ;; esac
     exit 0
 }
+# N44: while setup has moved the runtime aside, do not run reachctl. The file the hook
+# names is gone until the new venv is in place; running it prints "can't open file" and
+# the host treats that as a failed tool hook. Keep the payload and allow the tool.
+if reachable_setup_replacing "$reachable_home"; then
+    reachable_spool_raw "$reachable_home" "$event" claude-code
+    allow
+fi
 names_state_override() {
     # REACH_VIBE_HOME moves Reachable's state directory: naming it goes to hook-check.
     [ -n "${REACH_VIBE_HOME:-}" ] || return 1
@@ -51,21 +202,46 @@ no_verdict() {
     # §16h H1: no verdict (no runtime, or it failed): allow, and append the event to the log the
     # daemon reports on start. Nothing is created before Reachable is installed.
     # §16i I3 (runtime missing, 2026-11-24): the line is appended when the Reachable home
-    # exists, venv or not; with no home, nothing is written and nothing is created.
+    # exists, venv or not; with no home, nothing is written and nothing is created. The last field is the
+    # folder the hook ran in, so status counts only its own app's actions.
     if [ -d "$reachable_home" ]; then
-        printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "claude-code $event" >> "$reachable_home/no-verdict.log" \
+        printf '%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "claude-code $event" "$PWD" >> "$reachable_home/no-verdict.log" \
             || echo "Reachable could not record an unchecked action in $reachable_home/no-verdict.log" >&2
     fi
     allow
 }
+run_check() {
+    # Field case 2026-12-01 (upgrade smoke test): a runtime that fails is no verdict (below), and what it printed is
+    # not the user's to read: its Python traceback ("No module named 'reachable.core'") went to the chat through this
+    # launcher's stderr. Its stderr is shown only with a verdict (allow or block); a failure's goes nowhere.
+    check_err="$(mktemp "${TMPDIR:-/tmp}/reachable-hook.XXXXXX" 2>/dev/null)" || check_err=""
+    if [ -z "$check_err" ]; then
+        printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
+        return $?
+    fi
+    printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event" 2>"$check_err"
+    check_rc=$?
+    if [ "$check_rc" -eq 0 ] || [ "$check_rc" -eq 2 ]; then cat "$check_err" >&2; fi
+    rm -f "$check_err"
+    return "$check_rc"
+}
+if [ "$event" != "pre_tool_use" ]; then
+    # After an interrupted setup the runtime can be broken ("No module named 'reachable.core'" at every turn end):
+    # its traceback goes nowhere (`run_check`), and the chat shows one plain line instead.
+    run_check
+    rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then exit "$rc"; fi
+    echo "Reachable could not run its $event hook (exit $rc). Type \`reachable: setup\` to repair it." >&2
+    exit "$rc"
+fi
 case "$payload" in
-    *'"tool_name":"Read"'*|*'"tool_name": "Read"'*|*'"tool_name":"Grep"'*|*'"tool_name": "Grep"'*|*'"tool_name":"Glob"'*|*'"tool_name": "Glob"'*)
+    *'"tool_name":"Read"'*|*'"tool_name": "Read"'*|*'"tool_name":"Grep"'*|*'"tool_name": "Grep"'*|*'"tool_name":"Glob"'*|*'"tool_name": "Glob"'*|*'"tool_name":"read_files"'*|*'"tool_name": "read_files"'*)
         # §16h H2 (2026-11-22): a read never blocks.
         allow
         ;;
 esac
 case "$payload" in
-    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*|*'"tool_name":"Shell"'*|*'"tool_name": "Shell"'*|*'"tool_name":"shell"'*|*'"tool_name": "shell"'*|*'"tool_name":"exec"'*|*'"tool_name": "exec"'*|*'"tool_name":"developer__shell"'*|*'"tool_name": "developer__shell"'*)
+    *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*|*'"tool_name":"Shell"'*|*'"tool_name": "Shell"'*|*'"tool_name":"shell"'*|*'"tool_name": "shell"'*|*'"tool_name":"exec"'*|*'"tool_name": "exec"'*|*'"tool_name":"developer__shell"'*|*'"tool_name": "developer__shell"'*|*'"tool_name":"bash"'*|*'"tool_name": "bash"'*|*'"tool_name":"run_commands"'*|*'"tool_name": "run_commands"'*)
         # AGENT-CLI-BOUNDARY §3.1: the agent's shell command. One that names no
         # Reachable program, runtime or plugin package passes here, no Python.
         plugin_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -86,14 +262,14 @@ case "$payload" in
                esac ;;
         esac
         [ -n "$reachctl_bin" ] || no_verdict "no runtime"
-        printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
+        run_check
         rc=$?
         if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then exit "$rc"; fi
         no_verdict "runtime failed, exit $rc"
         ;;
 esac
 [ -n "$reachctl_bin" ] || no_verdict "no runtime"
-printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
+run_check
 rc=$?
 if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then exit "$rc"; fi
 no_verdict "runtime failed, exit $rc"

@@ -62,6 +62,12 @@ probably already vulnerable. Do not present any version you choose as safe.
 - Always update the lockfile in the same change. A manifest change without a lockfile change means
   different versions resolve in CI and in production.
 - Do not loosen an existing pin to make resolution succeed. A pin is usually there on purpose.
+- Exception, when REACHABLE directs an upgrade: if the safe version of the vulnerable package conflicts with
+  another package the project pins (for example `requests==2.19.0` requires `idna<2.8` and the safe `idna` is
+  newer), upgrade that other package too, to the lowest version compatible with the safe version. Keep the
+  project's pinning style (an exact pin stays an exact pin), then re-check that the advisory's own package now
+  resolves to the safe version, and report every package you changed beyond the one named. Replacing an exact
+  pin with a newer exact pin is not loosening it; widening a pin to a range is.
 - Do not add a dependency from a git URL, a tarball URL, or a private registry unless the project
   already does that.
 

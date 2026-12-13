@@ -38,7 +38,7 @@
       {
         "hooks": [
           {
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/inject-directive.sh\"",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/reachable-hook\" inject_directive",
             "timeout": 5,
             "type": "command"
           }
@@ -60,6 +60,17 @@
         "hooks": [
           {
             "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/turn-end-notice.sh\"",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/reachable-hook\" stop",
             "timeout": 5,
             "type": "command"
           }

@@ -6,7 +6,9 @@
         ".claude/settings.json"
       ],
       "managed_block_files": [],
+      "marked_skill_dirs": [],
       "mcp_config_files": [],
+      "own_xdg_config_files": [],
       "plugin_parent_dirs": [
         ".claude/plugins",
         ".claude/plugins/cache/*/*",
@@ -21,15 +23,34 @@
         ".claude/settings.json"
       ]
     },
+    "cline": {
+      "display_name": "Cline",
+      "hook_tell_files": [],
+      "managed_block_files": [],
+      "marked_skill_dirs": [],
+      "mcp_config_files": [
+        ".config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+      ],
+      "own_xdg_config_files": [],
+      "plugin_parent_dirs": [
+        ".cline/plugins"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [],
+      "skill_roots": [],
+      "workspace_files": []
+    },
     "codex": {
       "display_name": "Codex",
       "hook_tell_files": [],
       "managed_block_files": [
         ".codex/AGENTS.md"
       ],
+      "marked_skill_dirs": [],
       "mcp_config_files": [
         ".codex/config.toml"
       ],
+      "own_xdg_config_files": [],
       "plugin_parent_dirs": [
         ".agents/plugins/plugins",
         ".codex/plugins"
@@ -39,15 +60,46 @@
       "skill_roots": [],
       "workspace_files": []
     },
+    "copilot": {
+      "display_name": "GitHub Copilot",
+      "hook_tell_files": [
+        ".copilot/hooks/reachable.json"
+      ],
+      "managed_block_files": [],
+      "marked_skill_dirs": [],
+      "mcp_config_files": [
+        ".copilot/mcp-config.json"
+      ],
+      "own_xdg_config_files": [],
+      "plugin_parent_dirs": [
+        ".copilot"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [
+        ".copilot/skills"
+      ],
+      "skill_roots": [
+        ".copilot/skills"
+      ],
+      "workspace_files": []
+    },
     "cursor": {
       "display_name": "Cursor",
       "hook_tell_files": [
-        ".cursor/hooks.json"
+        ".cursor/hooks.json",
+        ".grok/hooks/reachable.json"
       ],
       "managed_block_files": [],
+      "marked_skill_dirs": [
+        [
+          ".grok/skills",
+          ".reachable-grok-skill"
+        ]
+      ],
       "mcp_config_files": [
         ".cursor/mcp.json"
       ],
+      "own_xdg_config_files": [],
       "plugin_parent_dirs": [
         ".cursor/plugins",
         ".cursor/plugins/local"
@@ -66,9 +118,11 @@
         ".config/devin/config.json"
       ],
       "managed_block_files": [],
+      "marked_skill_dirs": [],
       "mcp_config_files": [
         ".config/devin/mcp_config.json"
       ],
+      "own_xdg_config_files": [],
       "plugin_parent_dirs": [
         ".config/devin/plugins"
       ],
@@ -85,9 +139,11 @@
       "display_name": "Goose",
       "hook_tell_files": [],
       "managed_block_files": [],
+      "marked_skill_dirs": [],
       "mcp_config_files": [
         ".config/goose/config.yaml"
       ],
+      "own_xdg_config_files": [],
       "plugin_parent_dirs": [
         ".agents/plugins",
         ".config/goose/extensions"
@@ -97,18 +153,45 @@
       "skill_roots": [],
       "workspace_files": []
     },
+    "kilo": {
+      "display_name": "Kilo Code",
+      "hook_tell_files": [],
+      "managed_block_files": [],
+      "marked_skill_dirs": [],
+      "mcp_config_files": [],
+      "own_xdg_config_files": [
+        "kilo/plugin/reachable.js"
+      ],
+      "plugin_parent_dirs": [
+        ".config/kilo",
+        ".config/kilo/plugins"
+      ],
+      "registration_cli": null,
+      "skill_link_roots": [
+        ".kilo/skills"
+      ],
+      "skill_roots": [
+        ".kilo/skills"
+      ],
+      "workspace_files": []
+    },
     "opencode": {
       "display_name": "OpenCode",
       "hook_tell_files": [],
       "managed_block_files": [],
+      "marked_skill_dirs": [],
       "mcp_config_files": [
         ".config/opencode/opencode.json"
       ],
+      "own_xdg_config_files": [],
       "plugin_parent_dirs": [
-        ".config/opencode/extensions"
+        ".config/opencode/extensions",
+        ".config/opencode/plugins"
       ],
       "registration_cli": null,
-      "skill_link_roots": [],
+      "skill_link_roots": [
+        ".config/opencode/skills"
+      ],
       "skill_roots": [
         ".config/opencode/skills"
       ],
@@ -119,6 +202,11 @@
     "reach-vibe",
     "reach-agent"
   ],
+  "daemon_lock": {
+    "home_dir": "run",
+    "name": "reach-vibe.lock",
+    "override_dir": "runtime"
+  },
   "data_dirs": [
     ".reachable-cache"
   ],
@@ -131,9 +219,15 @@
   "hook_tell_files": [
     ".claude/settings.json",
     ".config/devin/config.json",
-    ".cursor/hooks.json"
+    ".copilot/hooks/reachable.json",
+    ".cursor/hooks.json",
+    ".grok/hooks/reachable.json"
   ],
   "host_cli_timeout_seconds": 60,
+  "host_home_env": {
+    ".copilot": "COPILOT_HOME",
+    ".grok": "GROK_HOME"
+  },
   "kept_on_uninstall": {
     ".reachable-cache": [
       "audit-logs"
@@ -142,8 +236,14 @@
   "legacy_hook_package_dirs": [
     ".agents/plugins/reachable",
     ".claude/plugins/reachable",
+    ".cline/plugins/reachable",
     ".codex/plugins/reachable",
     ".config/devin/plugins/reachable-plugin-installer",
+    ".config/kilo/reachable-plugin",
+    ".config/opencode/extensions/reachable",
+    ".config/opencode/plugins/reachable",
+    ".copilot/reachable-plugin",
+    ".cursor/plugins/local/reachable",
     ".cursor/plugins/reachable"
   ],
   "managed_block_files": [
@@ -153,12 +253,24 @@
       "path": ".codex/AGENTS.md"
     }
   ],
+  "marked_skill_dirs": [
+    [
+      ".grok/skills",
+      ".reachable-grok-skill"
+    ]
+  ],
   "mcp_config_files": [
     ".codex/config.toml",
+    ".config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
     ".config/devin/mcp_config.json",
     ".config/goose/config.yaml",
     ".config/opencode/opencode.json",
+    ".copilot/mcp-config.json",
     ".cursor/mcp.json"
+  ],
+  "own_hook_files": [
+    ".copilot/hooks/reachable.json",
+    ".grok/hooks/reachable.json"
   ],
   "plugin_parent_dirs": [
     ".agents/plugins",
@@ -168,18 +280,48 @@
     ".claude/plugins/marketplaces/*/plugins",
     ".claude/plugins/marketplaces/*/plugins/*",
     ".claude/plugins/marketplaces/reachable-local/plugins",
+    ".cline/plugins",
     ".codex/plugins",
     ".config/devin/plugins",
     ".config/goose/extensions",
+    ".config/kilo",
+    ".config/kilo/plugins",
     ".config/opencode/extensions",
+    ".config/opencode/plugins",
+    ".copilot",
     ".cursor/plugins",
     ".cursor/plugins/local"
   ],
   "process_poll_seconds": 0.5,
   "process_reap_seconds": 5.0,
   "process_terminate_grace_seconds": 5.0,
+  "shipped_gate1_skill_trees": {
+    "reachable-best-practice": [
+      "03a66138d90c5b8760bde35275e74718d79199e2d0d8b83857a8e54228bcb98e",
+      "05891d29b5106f22d48f8e5beda0dc5cc146c2c4ccbf105fe985634cfc8e7f70",
+      "083d9d16ab8f0ddb687e1a877faf25d23d3e71b3c6699e1da4224c3c02d1706a",
+      "387ae7033a215424c0da8bb62fe5464f2102bd26ae1f97795c4791ab678ee275",
+      "84f2297f306f3233bd315c1bd0e0c72f28ea4b4ec68e1bfd01e50cb5736d30d3",
+      "d108e8b4a75eb08a0cbc7d13d99d6f7d7ca288b1956e8036578140beb7f0fc59",
+      "d7e6c52923d3bb4ad76fb5859f70ce02ada3fb2600ee32f5f503059b45a5875f",
+      "f0b1b3cb55854638e60ddbdbd8536bfdfacb56c0e63e3c59cadfa98810a96acf"
+    ],
+    "reachable-cli-boundary": [
+      "01ba9ffc70802776c40ce59fe62a73362d1779eefe19ecb44a7efe9bbfce0fb5",
+      "132a5a4161737f1bb63930c1a5f4167ccf0193ac21676fd173ddff525f981f71",
+      "16699fe7c2369fd2d549e75ea8455e14e0b65d2f30fa1f00cd9e15cbb2601756",
+      "5fd45b4b5dba814e00f515fc1dd1320e3ecfffeb5b1ef9732dfadd0775f96775",
+      "64bc9f686d2a9c3e64f1933d7b87e981c4db0edfc210bb5b2c1552ab271892f3",
+      "795c22088f2ec0d1ea3faf3c720d02751b497feac7b0b57dda9fc36d7b6ad6f2",
+      "84c5429761d8511cb4f5e45e4290d41bbac3477ec05f47101ea2ea0c128851f2",
+      "ded95708a77268094b4960a68485703e8089f67ec58d13e8e99469f4ab7e8e47"
+    ]
+  },
   "skill_link_roots": [
-    ".config/devin/skills"
+    ".config/devin/skills",
+    ".config/opencode/skills",
+    ".copilot/skills",
+    ".kilo/skills"
   ],
   "sqlite_connect_seconds": 30.0,
   "withdrawn_skills": {
