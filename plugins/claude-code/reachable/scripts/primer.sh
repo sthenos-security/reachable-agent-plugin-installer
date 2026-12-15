@@ -57,10 +57,9 @@ AGENT COMMANDS
 To choose what Reachable does, type `reachable: fix`, `reachable: scan` or
 `reachable: off`. Choosing fix or scan requests a scan; off scans nothing.
 
-reachable: uninstall runs inside this agent. It previews full removal, asks
-whether to export history and settings and asks for your confirmation, then
-removes REACHABLE's plugins, skills, daemon, active jobs and local data. Restart
-the agent afterwards to release the MCP process in this session.
+reachable: uninstall runs inside this agent. It removes Reachable at once,
+without a preview or a confirmation question, and reports what it removed.
+Restart the agent afterwards to release the MCP process in this session.
 
 MCP TOOLS
 ---------

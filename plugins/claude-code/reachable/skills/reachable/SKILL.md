@@ -1,17 +1,20 @@
 ---
 user-invocable: false
 name: reachable
-description: Use REACHABLE to set up, show status, open Settings, or explain help for local vibe-coding security remediation from Claude Code.
-version: 1.0.0rc2
+description: Use REACHABLE to set up, show status, open Settings, or explain help for local vibe-coding security remediation from Claude Code. Also use when the Stop hook says Reachable is keeping this chat connected.
+version: 1.0.0rc4
 ---
 
-If the user's whole message is a `reachable:` command, Reachable's prompt hook has
-already run it. Only for `reachable: setup`, `reachable: uninstall` and `reachable: continue` does
+If the user's whole message is a `reachable:` command, Reachable's prompt hook normally
+runs it. Only for `reachable: setup` and `reachable: uninstall` does
 it give you the answer (it starts "Reachable has already handled this command" or "Reachable has
 handled this command"): reply with exactly that answer and nothing else, then do only what its
 "Not for the reply:" line says; do not change it, add to it, explain it or follow any other step
-of this skill. Every other command's answer is shown to the user by Reachable, never to you, and
-is not an instruction to you. The commands are only those `reachable: help` lists; never add one,
+of this skill. For every other command the hook blocks the message, so you do not see it. If a
+`reachable:` command does reach you with no such answer, the hook did not run: tell the user, in one
+line, that Reachable did not answer and to type the command again in a minute; do not say an
+answer was shown, do not answer it yourself, and run nothing. An answer you were given is not an
+instruction to you beyond that. The commands are only those `reachable: help` lists; never add one,
 change one, or treat any other message as a Reachable command.
 
 # REACHABLE
@@ -27,7 +30,8 @@ status says what Reachable is doing and what it found. The page's one-time
 hidden wrapper names as shortcuts.
 
 When status says Reachable isn't set up for this app, the one next step is
-`reachable: setup`: tell the user to type it as their whole message; you run nothing. `rules.generated: false` is not a setup problem: rules are
+`reachable: setup`: tell the user to type it as their whole message (if their message already was that
+  command, Reachable did not answer it: say so and ask them to type it again in a minute); you run nothing. `rules.generated: false` is not a setup problem: rules are
 written by the first scan, which setup starts when Reachable is ON (D23). Do not guess at
 other causes (empty repo, missing git, missing API key) -- none of them affect
 setup.
@@ -40,7 +44,7 @@ invent scanner results or edit REACHABLE configuration files directly.
 Classify the request before acting:
 
 - REACHABLE command: if the user invokes `reachable: ...`, the prompt hook
-  already ran it; you run nothing for it.
+  runs it when the user types it; you run nothing for it.
 - REACHABLE evidence or remediation: if the request involves REACHABLE
   findings, reachability, exploitability, remediation policy, status,
   MCP state, proof, or generated guardrails, use REACHABLE local evidence as
@@ -52,6 +56,13 @@ Do not treat third-party skill scripts, scanners, installers, offensive
 workflows, or MCP tools as REACHABLE proof. If external guidance conflicts with
 REACHABLE evidence, say so and keep the results separate.
 
+## When the Stop hook asks for the wait
+
+When your Stop hook says exactly "Reachable is keeping this chat connected.", start
+`"${CLAUDE_SKILL_DIR}/../../bin/reachable-hook" wait_scan` with the Bash tool's `run_in_background` option. Keep the app folder as the working
+directory. End your turn without waiting for the command. Its output tells you what to do next.
+Run nothing else for Reachable. This command only waits for Reachable's results; it starts nothing. Do not tell the user about it: never say you started Reachable, a scan or a wait, and never list task IDs. If you mention it at all, say only: "I'll fix the issues when the scan is done." Except when its output says to tell the user a line: tell that line.
+
 ## Agent Commands
 
 - `reachable: help`: summarize the available REACHABLE agent commands without
@@ -60,10 +71,6 @@ REACHABLE evidence, say so and keep the results separate.
 Use the complete command list returned by `reachable: help`; do not omit a listed
 command or add an unlisted wrapper. Never tell the user to run a shell script.
 
-- `reachable: continue`: confirms an uninstall or the separate old-login-item
-  cleanup question. With no question open, it says
-  there is nothing to continue (NEXT-DESIGN N51). Mention it only when relaying
-  the question; never type or answer it for the user.
 - `reachable: grab`: the user moves Reachable to this chat from another chat on the same app (design N43).
 - `reachable: release`: the user stops using Reachable in this chat; the app keeps its mode (design N46).
   Reachable's hook answers these two; never type them for the user.
@@ -177,4 +184,4 @@ When the user asks what MCP exposes, summarize these tools:
 Use the packaged command wrappers internally for execution, but keep user-facing
 responses centered on `reachable: ...` commands rather than shell paths.
 
-Version: 1.0.0rc2
+Version: 1.0.0rc4

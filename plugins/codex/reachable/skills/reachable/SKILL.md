@@ -1,7 +1,7 @@
 ---
 name: reachable
 description: Use REACHABLE to set up, show status, open Settings, or explain help for local vibe-coding security remediation from Codex.
-version: 1.0.0rc2
+version: 1.0.0rc4
 ---
 
 # REACHABLE
@@ -50,10 +50,6 @@ REACHABLE evidence, say so and keep the results separate.
 Use the complete command list returned by `reachable: help`; do not omit a listed
 command or add an unlisted wrapper. Never tell the user to run a shell script.
 
-- `reachable: continue`: confirms an uninstall or the separate old-login-item
-  cleanup question. With no question open, it says
-  there is nothing to continue (NEXT-DESIGN N51). Mention it only when relaying
-  the question; never type or answer it for the user.
 - `reachable: grab`: the user moves Reachable to this chat from another chat on the same app (design N43).
 - `reachable: release`: the user stops using Reachable in this chat; the app keeps its mode (design N46).
   Reachable's hook answers these two; never type them for the user.
@@ -167,4 +163,4 @@ When the user asks what MCP exposes, summarize these tools:
 Use the packaged command wrappers internally for execution, but keep user-facing
 responses centered on `reachable: ...` commands rather than shell paths.
 
-Version: 1.0.0rc2
+Version: 1.0.0rc4

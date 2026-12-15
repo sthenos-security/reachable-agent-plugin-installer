@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import copy
 import enum
+import errno
 import fcntl
 import hashlib
 import json
@@ -330,6 +331,7 @@ def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: Ed
 
             edit_text(marketplace_json, drop_ours)
         removed.append(f"codex marketplace entry in {marketplace_json}")
+    removed.extend(remove_codex_host_plugin_tables(home=home, act=act, edit_text=edit_text))
     return removed
 
 
@@ -1427,6 +1429,89 @@ _HOST_KEY = r"""[ \t]*(?:[A-Za-z0-9_-]+|"[^"\n]*"|'[^'\n]*')[ \t]*=[^\n]*\n"""
 _HOST_PLUGIN_TABLE = re.compile(
     r"(?:(?<=\n)\n)?(?:" + "|".join(re.escape(h) for h in HOST_PLUGIN_TABLE_HEADERS)
     + "|" + _HOST_HOOK_TRUST_HEADER + r")[ \t]*(?:#[^\n]*)?\n(?:" + _HOST_KEY + r")*")
+_CODEX_TOML_TABLE = re.compile(
+    r"(?m)^[ \t]*(?P<open>\[\[|\[)(?P<body>[^\]\r\n]+)(?P<close>\]\]|\])[ \t]*(?:#[^\r\n]*)?(?:\r?\n|$)"
+)
+_CODEX_PLUGIN_TABLE_KEY = re.compile(r"^plugins\.(?:\"(?P<double>[^\"]+)\"|'(?P<single>[^']+)')(?:\.|$)")
+
+
+def _codex_reachable_plugin_table(body: str) -> bool:
+    """Whether a TOML table header belongs to one of our Codex plugin ids."""
+    key = _CODEX_PLUGIN_TABLE_KEY.match(body)
+    if key is None:
+        return False
+    plugin_id = key.group("double") or key.group("single")
+    return any(plugin_id == f"reachable@{marketplace}" for marketplace in CODEX_MARKETPLACES)
+
+
+def _codex_other_marketplace_use(headers: List[Any], home: Path) -> bool:
+    """Keep our marketplace table when another plugin or package still uses it."""
+    for match in headers:
+        body = match.group("body")
+        key = _CODEX_PLUGIN_TABLE_KEY.match(body)
+        if key is None:
+            continue
+        plugin_id = key.group("double") or key.group("single")
+        if plugin_id.endswith("@sthenos-security") and plugin_id != "reachable@sthenos-security":
+            return True
+    cache_root = home / ".codex" / "plugins" / "cache" / "sthenos-security"
+    if cache_root.is_symlink():
+        return True
+    if cache_root.is_dir():
+        try:
+            if any(child.name != "reachable" for child in cache_root.iterdir()):
+                return True
+        except OSError as exc:
+            # If the sibling packages cannot be inspected, preserve the shared marketplace.
+            print(f"Reachable kept the Codex marketplace: could not list its installed packages ({exc.strerror}).",
+                  file=sys.stderr)
+            return True
+    return False
+
+
+def remove_codex_host_plugin_tables(*, home: Path, act: bool, edit_text: EditText) -> List[str]:
+    """Remove only Codex's exact Reachable plugin tables; keep unrelated Codex settings.
+
+    The host CLI normally removes these registrations. This file-based cleanup also handles an
+    absent or older CLI. The published marketplace table is shared, so it stays when another
+    plugin table or cached package still uses that marketplace.
+    """
+    path = home / ".codex" / "config.toml"
+    if not path.is_file():
+        return []
+
+    removed_tables: List[str] = []
+
+    def change(text: str) -> Optional[str]:
+        headers = list(_CODEX_TOML_TABLE.finditer(text))
+        if not headers:
+            return None
+        keep_marketplace = _codex_other_marketplace_use(headers, home)
+        ranges: List[Tuple[int, int]] = []
+        names: List[str] = []
+        for index, match in enumerate(headers):
+            body = match.group("body")
+            is_plugin = _codex_reachable_plugin_table(body)
+            is_marketplace = body == "marketplaces.sthenos-security"
+            if not is_plugin and not (is_marketplace and not keep_marketplace):
+                continue
+            end = headers[index + 1].start() if index + 1 < len(headers) else len(text)
+            ranges.append((match.start(), end))
+            name = body.split(".", 1)[-1]
+            names.append(f"Codex table {name} in {path}")
+        if not ranges:
+            return None
+        updated = text
+        for start, end in reversed(ranges):
+            updated = updated[:start] + updated[end:]
+        removed_tables.extend(names)
+        return updated
+
+    if act:
+        edit_text(path, change)
+    else:
+        change(path.read_text(encoding="utf-8"))
+    return removed_tables
 
 
 def cut_spans(text: str, record: Dict[str, Any], *, path: Path, hoist: Optional[List[str]] = None) -> Tuple[str, str]:
@@ -1802,8 +1887,7 @@ YOUR_CODE = "Your code isn't touched."
 OTHER_FILES_STAY = "Reachable files from other agents stay."  # only when no other agent uses it (machine goes)
 #: Amended 2026-11-28 (owner): one rule. The program keeps running while other apps or agents use it.
 KEEPS_RUNNING = "Reachable keeps running for your other apps."
-# §16i I1 (2026-11-23): the answer is typed as `reachable: continue`, a line the
-# prompt hook adds after this preview; "Reply yes" is gone.
+# N105 (Al 2026-12-13): the typed `reachable: uninstall` asks nothing; these are the terminal's and the page's preview.
 ASK = "Remove it?"
 ASK_DETAILS = 'Say "details" to see every file first.'
 ASK_DETAILS_EVERYWHERE = ('Say "details" to see every file first, or "everywhere" '
@@ -2589,15 +2673,29 @@ class NoRuntimeUninstall:
             # FIX-CAMPAIGN v2.39: Kilo's plugin file, written by the package install (no install record exists when
             # setup never ran), under `$XDG_CONFIG_HOME` as the install writes it.
             xdg = (self.env.get("XDG_CONFIG_HOME") or "").strip()
-            base = Path(os.path.expanduser(xdg)) if xdg else self.home / ".config"
+            base = (Path(os.path.expanduser(xdg)) if xdg else self.home / ".config").resolve()
             removed: List[str] = []
             for rel in spec.get("own_xdg_config_files", ()):
-                path = base / rel
-                if path.is_symlink() or not path.is_file():
+                candidate = base / rel
+                if candidate.is_symlink():
+                    continue
+                path = candidate.resolve()
+                if not path.is_relative_to(base):
+                    continue
+                if not path.is_file():
                     continue
                 if act:
-                    backup_copy(path)
                     path.unlink()
+                    parent = path.parent
+                    while parent != base:
+                        try:
+                            parent.rmdir()
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                                print(f"Reachable could not prune the empty folder {parent} ({exc.strerror}).",
+                                      file=sys.stderr)
+                            break
+                        parent = parent.parent
                 removed.append(f"Reachable's file {path}")
             return removed
 
@@ -2886,7 +2984,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 LEFTOVER_WAITS = "Reachable was updated; your agent may be woken once."
 LEFTOVER_MCP = "Restart your other chats to use the new Reachable."
 LEFTOVER_SCANNERS = "Reachable stopped {count} scanner process{es} left by an older copy of itself."
-LEFTOVER_LOGIN_ITEM = "An older Reachable starts at login ({path}). Remove it? It's no longer used."
 LEFTOVER_LOGIN_ITEM_REMOVED = "Removed {path}: Reachable no longer starts at login from it."
 LEFTOVER_OTHER_INSTALL = ("Another Reachable is installed in {agent} at {where}. Remove it with `{command}`, then type "
                           "`reachable: setup` again.")
@@ -3027,7 +3124,6 @@ def leftovers_main(argv: List[str]) -> int:
     sub = parser.add_subparsers(dest="step", required=True)
     after = sub.add_parser("after-stop")
     after.add_argument("--updating", action="store_true")
-    sub.add_parser("login-items")
     sub.add_parser("remove-login-items")
     others = sub.add_parser("other-installs")
     others.add_argument("--agent", required=True)
@@ -3043,8 +3139,6 @@ def leftovers_main(argv: List[str]) -> int:
         for folder in found:
             print(LEFTOVER_OTHER_INSTALL.format(agent=args.agent_name, where=folder, command=f"rm -rf {folder}"))
         return 1 if found else 0
-    if args.step == "login-items":
-        return _print_lines(LEFTOVER_LOGIN_ITEM.format(path=path) for path in login_items(home, reachable_home))
     if args.step == "remove-login-items":
         return _print_lines(remove_login_items(home, reachable_home))
     return _after_stop(reachable_home, updating=args.updating)

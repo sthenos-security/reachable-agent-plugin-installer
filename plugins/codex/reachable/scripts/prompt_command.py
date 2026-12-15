@@ -16,9 +16,8 @@ The whole message, trimmed, on one line. Anything else is not a command: exit NO
 print nothing, and the host hands the message to the agent unchanged. A command is run as an
 argument list (never through a shell); its output is shown to the user and the turn ends.
 
-`uninstall` asks a question; the user's next typed message answers it with `continue`; not typing it keeps Reachable.
-Nothing is written to remember the question (§16i I3): it is read back from the session transcript the
-host names in the payload (`transcript_path`). `setup` asks nothing (REACHABLE-PLUGIN-NEXT-DESIGN N1): it
+`uninstall` removes at once and says what it removed (N105, Al 2026-12-13: "uninstall is final"); `continue` is
+removed and answers "There's nothing to continue." in every state. `setup` asks nothing (REACHABLE-PLUGIN-NEXT-DESIGN N1): it
 installs, then opens the Settings page, where the user clicks Save and start (§S7).
 """
 
@@ -39,7 +38,7 @@ from pathlib import Path
 NOT_A_COMMAND = 3
 #: Plugin design §5.0: the plugin shows the answer word for word. Said outright because an agent in the middle of a
 #: task summarised the status answer (live walk 2026-11-28). PND §M1.1 rule 7 (Al 2026-12-11): only `setup` and
-#: `uninstall` with its `continue` are still relayed through the agent (`RELAYED_COMMANDS`); every other command's answer
+#: `uninstall` are still relayed through the agent (`RELAYED_COMMANDS`); every other command's answer
 #: is shown by the hook (`_block`).
 RELAY_INSTRUCTION = ("Reachable has already handled this command; do not run anything. Reply to the user "
                      "with exactly the text below, word for word, even if you are in the middle of another task, "
@@ -59,6 +58,9 @@ WAIT_QUIET = ("This command only waits for Reachable's results; it starts nothin
               "it: never say you started Reachable, a scan or a wait, and never list task IDs. If you mention it at "
               "all, say only: \"I'll fix the issues when the scan is done.\" Except when its output says to tell "
               "the user a line: tell that line.")
+#: M9.2: the Claude Code Stop reason is visible. The Reachable skill handles this sentence.
+CLAUDE_WAIT_REASON = "Reachable is keeping this chat connected."
+CLAUDE_WAIT_SKILL_TRIGGER = f"Also use when the Stop hook says {CLAUDE_WAIT_REASON}"
 #: Setup asks for the same wait while the install or update is still running. The sentence has to say that,
 #: not that a scan is finishing (Al 2026-12-03).
 SETUP_QUIET_LINE = "Hang on. Reachable isn't done yet."
@@ -94,8 +96,7 @@ SETUP_STARTED_STARTS = ("Installing Reachable (about ", "Reachable is updating t
                         ALREADY_SET_UP_START,
                         "The Reachable page is open in your browser on Settings.",
                         "The Reachable page is open in your browser on Control.")
-#: §16d D26 (3): the uninstall preview shows 3 lines; every path waits until the user says "details".
-DETAILS_FOR_AGENT = 'Not for the reply: only if the user then says "details", reply with exactly the list below.'
+#: §16d D26 (3): the uninstall answer shows 3 lines; every path waits for the `Details:` line (never relayed, N105).
 _DETAILS_LINE = "\nDetails:"
 
 #: Unified §16i I1: `reachable:` or `/reachable:`, the colon required. Without it a sentence that
@@ -120,12 +121,11 @@ UNKNOWN_COMMAND = "This is not a valid Reachable command. See `reachable: help`.
 DID_YOU_MEAN = "Did you mean `reachable: {}`?"
 
 
-def is_did_you_mean(reply: str) -> bool:
-    """A "Did you mean" reply asked nothing and answered nothing: the question or offer before it stays open (field
-    case 2026-12-01: `reachable: continu` then `reachable: continue` lost the takeover offer)."""
-    return DID_YOU_MEAN.partition("{}")[0] in reply
 #: A misspelt `reachable` with a colon, then a command word (`reachbale: fix`, `rechable : status`). The colon and a
 #: command (or a near miss of one) are both required, so an ordinary sentence still reaches the agent.
+#: A command with any other characters around it: backticks, quotes, brackets, `*`, `>`, `-`, punctuation
+#: (`reachable: status`, "reachable: fix", **reachable: off**, > reachable: setup). Group 1 is the text inside.
+_WRAPPED = re.compile(r"^[^\w/]+(.+?)[^\w]*$|^(.+?)[^\w]+$")
 _NEAR_PREFIX = re.compile(r"^/?([a-z]+)[ \t]*:[ \t]*([a-z]+)((?:[ \t].*)?)$", re.IGNORECASE)
 _CLOSE = 0.75
 
@@ -140,10 +140,7 @@ CONFIRM_USAGE = "reachable: confirm <the 4 digits shown on the Settings page>"
 #: Said when the runtime that sends the code to the daemon is not installed.
 CONFIRM_NO_RUNTIME = "Reachable is not installed on this computer, so nothing was confirmed."
 
-#: The question line (§16i I1): the hook appends it to the uninstall preview; `continue` finds the open question by
-#: it in the hook's reply. Setup asks none (REACHABLE-PLUGIN-NEXT-DESIGN N1, §4).
-UNINSTALL_QUESTION = "To remove it, type `reachable: continue`."
-#: Unified §5.0 state table: "continue | — | no question | unchanged | "There's nothing to continue."".
+#: N105 (Al 2026-12-13): `continue` is removed; typed, it answers this in every state.
 NOTHING_TO_CONTINUE = "There's nothing to continue."
 #: N46: `release` in a chat that does not own the app (owner_gate.NOT_HERE, kept
 #: equal; this script runs without the runtime).
@@ -151,9 +148,6 @@ NOT_HERE = "Reachable doesn't run in this chat."
 #: The owner gate could not be asked, so `grab` or `release` changed nothing (§M1.1 rule 8: said, never silent).
 OWNER_UNKNOWN = ("Reachable couldn't tell which chat it runs in ({reason}), so nothing was changed. "
                  "Type `reachable: {command}` again.")
-UNINSTALL_DECLINED = "OK, Reachable stays installed."
-#: Tracker C-6: a transcript entry outside the host's shape answers `continue` with one line.
-TRANSCRIPT_UNREADABLE = "Reachable couldn't read this session's history, so `reachable: {command}` did nothing."
 #: REACHABLE-PLUGIN-NEXT-DESIGN §M1.1 rule 8: a command that failed with no output.
 COMMAND_FAILED = "`reachable: {command}` failed (exit {code})."
 
@@ -223,6 +217,17 @@ def parse(message: str) -> Command | None:
             command = _close_to(near.group(2), (*COMMANDS, *HIDDEN_ALIASES))
             if command is not None:
                 raise Refused(DID_YOU_MEAN.format(_listed(command)))
+        wrapped = _WRAPPED.match(text)
+        if wrapped is not None:
+            # Al 2026-12-13: the grammar is `/`? `reachable` `:` command; "any other characters should create a did you
+            # mean" when the command can be figured out (field: Thomas, rc2, every typed command in backticks). The
+            # text inside goes through this same handler; a command it finds is a near miss, its own typos answer as
+            # they do unwrapped, and anything else stays the agent's.
+            inner = (wrapped.group(1) or wrapped.group(2)).strip()
+            if inner and inner != text:
+                command = parse(inner)
+                if command is not None:
+                    raise Refused(DID_YOU_MEAN.format(_listed(command.name)))
         return None
     rest = match.group(1).strip()
     try:
@@ -342,7 +347,8 @@ def _uninstall(args: list[str]) -> Command:
     if lowered != []:
         raise _usage_error("uninstall")
     flags = (("--everywhere",) if everywhere else ()) + (("--purge",) if purge else ())
-    return Command("uninstall", "uninstall.sh", flags + ("--preview",))
+    # N105 (Al 2026-12-13): uninstall is final: no preview, no question, no second turn.
+    return Command("uninstall", "uninstall.sh", flags + ("--yes", "--no-export"))
 
 
 _COMMAND_BUILDERS = {
@@ -365,7 +371,7 @@ _COMMAND_BUILDERS = {
 def _answer(name: str, args: list[str]) -> Command:
     if args:
         raise _usage_error(name)
-    return Command(name, "", ())  # no script: resolved against the open question, or answered by the owner gate
+    return Command(name, "", ())  # no script: answered by `run` (`continue`) or by the owner gate
 
 
 #: Claude Code records a slash command the user typed (`/reachable:off`) as a user entry whose whole text is these
@@ -531,79 +537,6 @@ def _check_host_transcript(path: Path) -> None:
     info = real.stat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
         raise TranscriptUnreadable(f"transcript {real} is not a regular file owned by this user")
-
-
-def open_question(transcript_path: str, current: str) -> Command | None:
-    """The question the user's previous typed message asked, None when there is none (§16i I1)."""
-    turn = _open_turn(transcript_path, current)
-    return None if turn is None else turn[0]
-
-
-def _last_turn(transcript_path: str, current: str) -> tuple[str, list[str]] | None:
-    """The user's previous typed message in this session and the hook's replies to it; None when there is none.
-    Any typed message after it closes it."""
-    if not isinstance(transcript_path, str):
-        raise TranscriptUnreadable(f"payload transcript_path is {type(transcript_path).__name__}, not a path")
-    path = Path(transcript_path)
-    if not path.exists():
-        return None  # the session's first message: nothing was asked yet
-    _check_host_transcript(path)
-    entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    turns: list[tuple[str, list[str]]] = []  # (typed prompt, hook replies after it)
-    for entry in entries:
-        typed = _typed_text(entry)
-        if typed is not None:
-            turns.append((typed, []))
-            continue
-        reply = _hook_reply(entry)
-        if reply is not None and turns:
-            turns[-1][1].append(reply)
-    # A mistyped command's "Did you mean" turn is skipped: what was open before it stays open.
-    turns = [turn for turn in turns if not (turn[1] and all(is_did_you_mean(reply) for reply in turn[1]))]
-    # The host may already have written the message being answered: it has no reply yet.
-    if turns and not turns[-1][1] and turns[-1][0].strip() == current.strip():
-        turns.pop()
-    return turns[-1] if turns else None
-
-
-def _open_turn(transcript_path: str, current: str) -> tuple[Command, list[str]] | None:
-    """The open question and the hook's replies to it, None when there is none (§16i I1).
-
-    Asked means: the previous typed prompt in this session parses to `uninstall` or `setup`, and the hook's reply to
-    it holds the question line. Any typed message in between closes it.
-    """
-    turn = _last_turn(transcript_path, current)
-    if turn is None:
-        return None
-    prompt, replies = turn
-    try:
-        asked = parse(prompt)
-    except Refused as exc:
-        # The previous message was a refused `reachable:` line: it asked no question.
-        print(f"prompt_command: previous message asked nothing: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return None
-    if asked is None:
-        return None
-    # The questions left: uninstall and the separate §S12 login-item cleanup prompt. Setup consent was removed (N1).
-    if asked.name not in ("uninstall", "setup") or not any(UNINSTALL_QUESTION in reply for reply in replies):
-        return None
-    return asked, replies
-
-
-def _resolve_answer(command: Command, payload: dict, current: str) -> Command | str:
-    """`continue` → the command that carries out an uninstall or the separate §S12 login-item cleanup question.
-    Setup has no install-consent question (N1); not typing `continue` keeps the login item in place. N51 retires
-    `exit`."""
-    turn = _open_turn(payload["transcript_path"], current)
-    asked = None if turn is None else turn[0]
-    if asked is None:
-        return NOTHING_TO_CONTINUE
-    if asked.name == "uninstall":
-        kept = tuple(a for a in asked.args if a != "--preview")
-        return Command("uninstall", "uninstall.sh", kept + ("--yes", "--no-export"))
-    if asked.name == "setup":
-        return Command("setup", "setup.sh", ("--remove-login-items",))
-    raise ValueError(f"no carry-out for question {asked.name!r}")
 
 
 def _prompt_text(payload: dict) -> str:
@@ -773,17 +706,10 @@ def run(payload: dict, scripts_dir: Path, *, host: str, timeout: float) -> tuple
         return NOT_A_COMMAND, ""
     if command.name == CONFIRM:
         return 0, confirm(command.args[0], host=host, transcript=payload.get("transcript_path"), timeout=timeout)
-    typed, answered = command.name, None
     if command.name == "continue":
-        try:
-            resolved = _resolve_answer(command, payload, message)
-        except (TranscriptUnreadable, json.JSONDecodeError) as exc:
-            print(f"prompt_command: {command.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
-            return 0, TRANSCRIPT_UNREADABLE.format(command=command.name)
-        if isinstance(resolved, str):
-            answered = resolved
-        else:
-            command = resolved
+        # N105 (Al 2026-12-13): `continue` is removed; it answers this in every state and asks nothing of the daemon.
+        return 0, NOTHING_TO_CONTINUE
+    typed = command.name
     if command.name == "setup" and (newer := runtime_is_newer(scripts_dir)) is not None:
         print(f"prompt_command: setup: the runtime {newer} is newer than this plugin; not downgraded", file=sys.stderr)
         return 0, NEWER_RUNTIME.format(have=newer)
@@ -794,8 +720,7 @@ def run(payload: dict, scripts_dir: Path, *, host: str, timeout: float) -> tuple
         print("prompt_command: setup: the runtime is another build; the owner gate is skipped", file=sys.stderr)
         gate = dict(_GATE_GO)
     else:
-        gate = owner_gate(payload, host, typed,
-                          "" if answered is not None or command.name == typed else command.name, timeout=timeout)
+        gate = owner_gate(payload, host, typed, "", timeout=timeout)
     if gate["action"] in ("refuse", "done"):
         return 0, gate["line"]  # "done": the gate's line is the whole answer (`release`)
     if gate["action"] == "took_over":
@@ -816,8 +741,6 @@ def run(payload: dict, scripts_dir: Path, *, host: str, timeout: float) -> tuple
         command = Command("status", "status.sh", ())
     # The takeover line (O6) leads the answer of the setup it let through; only the refusal's own line is dropped.
     told = gate["line"] if gate["action"] in ("go", "took_over") else None
-    if answered is not None:
-        return 0, _with_line(told, answered)
     if command.name == "setup":
         try:
             cwd = launch_folder(payload, host)
@@ -935,13 +858,8 @@ def _run_command(command: Command, payload: dict, scripts_dir: Path, *, timeout:
     text = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
     if done.returncode != 0 and not text:
         text = COMMAND_FAILED.format(command=command.name, code=done.returncode)
-    if command.name == "uninstall" and "--preview" in command.args and done.returncode == 0:
-        shown, found, details = text.partition(_DETAILS_LINE)
-        text = shown.rstrip() + "\n" + UNINSTALL_QUESTION
-        if found and details.strip():
-            text += "\n\n" + DETAILS_FOR_AGENT + _DETAILS_LINE + details
-    elif command.name == "uninstall" and done.returncode == 0:
-        # Rev 6 §6.4: "Paths only on `details`." After `continue` the removed paths are not relayed.
+    if command.name == "uninstall" and done.returncode == 0:
+        # Rev 6 §6.4: "Paths only on `details`." The removed paths are not relayed (N105: no question, one turn).
         text = text.partition(_DETAILS_LINE)[0].rstrip()
     return 0, text
 
@@ -1003,9 +921,8 @@ def _command_word(payload: dict) -> str | None:
 
 
 #: PND §M1.1 rule 7's exceptions, still relayed through the agent: `setup` (its turn starts the Claude Code wait, §S10
-#: activation) and `uninstall` with its `continue` (rule 10 reads the question back from the session history, where
-#: only a relayed answer is written; nothing may be stored).
-RELAYED_COMMANDS = ("setup", "uninstall", "continue")
+#: activation) and `uninstall` (N105: it asks no question; nothing is read back from the session history).
+RELAYED_COMMANDS = ("setup", "uninstall")
 
 
 def _relays(payload: dict) -> bool:

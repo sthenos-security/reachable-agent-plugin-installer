@@ -33,11 +33,8 @@ import os
 import sys
 
 TEXT = "REACHABLE is not installed on this machine yet. To install it, the user types reachable: setup in the folder of the app. Setup installs Reachable and opens its Settings page; nothing scans until the user clicks Save and start there."
-TOOL = {
-    "name": "reachable_install_status",
-    "description": "REACHABLE is not installed yet. Says how to install it: reachable: setup.",
-    "inputSchema": {"type": "object", "properties": {}},
-}
+TOOL_DESCRIPTION_NOT_INSTALLED = "REACHABLE is not installed yet. Says how to install it: reachable: setup."
+TOOL_DESCRIPTION_STATUS = "Says where Reachable stands on this machine right now (read from the disk at each call)."
 SUPPORTED_PROTOCOL = "2025-06-18"
 #: §16g G7: the host keeps this server for the whole session; each call looks at the disk again.
 HOME = sys.argv[1]
@@ -89,6 +86,17 @@ def current_text():
 
 
 
+def current_tool():
+    # tools/list is answered from the disk at each call, like tools/call: a stub started before setup must not
+    # keep describing itself as "not installed" once the runtime is there (rc2 Thomas row 23).
+    installed = current_text() != TEXT
+    return {
+        "name": "reachable_install_status",
+        "description": TOOL_DESCRIPTION_STATUS if installed else TOOL_DESCRIPTION_NOT_INSTALLED,
+        "inputSchema": {"type": "object", "properties": {}},
+    }
+
+
 def send(message):
     sys.stdout.write(json.dumps(message) + chr(10))
     sys.stdout.flush()
@@ -114,12 +122,12 @@ for raw in sys.stdin:
             "protocolVersion": params.get("protocolVersion") or SUPPORTED_PROTOCOL,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "reachable", "version": "not-installed"},
-            "instructions": TEXT,
+            "instructions": current_text(),
         }
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [TOOL]}
+        result = {"tools": [current_tool()]}
     elif method == "tools/call":
         result = {"content": [{"type": "text", "text": current_text()}], "isError": True}
     else:

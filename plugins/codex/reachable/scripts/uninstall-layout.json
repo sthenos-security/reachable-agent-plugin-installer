@@ -53,7 +53,8 @@
       "own_xdg_config_files": [],
       "plugin_parent_dirs": [
         ".agents/plugins/plugins",
-        ".codex/plugins"
+        ".codex/plugins",
+        ".codex/plugins/cache/*/*"
       ],
       "registration_cli": null,
       "skill_link_roots": [],
@@ -282,6 +283,7 @@
     ".claude/plugins/marketplaces/reachable-local/plugins",
     ".cline/plugins",
     ".codex/plugins",
+    ".codex/plugins/cache/*/*",
     ".config/devin/plugins",
     ".config/goose/extensions",
     ".config/kilo",

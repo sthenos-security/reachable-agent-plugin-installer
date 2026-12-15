@@ -39,11 +39,6 @@ while [ "$#" -gt 0 ]; do
       background=1
       shift
       ;;
-    --remove-login-items)
-      # §S12: the user's yes to "An older Reachable starts at login (<file>). Remove it?" (`reachable: continue`).
-      if [ "$#" -ne 1 ]; then reachable_setup_usage; fi
-      exec python3 -I "$script_dir/uninstall_core.py" leftovers remove-login-items
-      ;;
     *)
       reachable_setup_usage
       ;;
@@ -331,7 +326,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   printf '%s\n' 'Setup didn'"'"'t finish: python3 isn'"'"'t installed. Install python3, then say `reachable: setup` to try again.' >&2
   exit 1
 fi
-if ! python3 -I "$script_dir/uninstall_core.py" leftovers other-installs --agent codex --agent-name Codex --package-root "$package_root" --glob '.agents/plugins/plugins/*'; then
+if ! python3 -I "$script_dir/uninstall_core.py" leftovers other-installs --agent codex --agent-name Codex --package-root "$package_root" --glob '.agents/plugins/plugins/*' --glob '.codex/plugins/cache/*/*/*'; then
   exit 1
 fi
 # Which folder (REACHABLE-PLUGIN-NEXT-DESIGN §S5). The folder setup runs in is the folder the agent was
@@ -598,7 +593,7 @@ reachable_stop_leftovers() {
 # plugin belongs to (the local build's stamp, else the plugin's own version) against the
 # runtime's installed build. Same and healthy: nothing is reinstalled; leftover daemons are still stopped below
 # (§S12), except when this app is already set up, which returns here.
-reachable_wanted="1.0.0rc2"
+reachable_wanted="1.0.0rc4"
 if [ -f "$package_root/.reachable-runtime-build" ]; then
   reachable_wanted="$(tr -d '[:space:]' < "$package_root/.reachable-runtime-build")"
 fi
@@ -650,20 +645,14 @@ if [ -n "$reachable_have" ] && [ "$reachable_have" = "$reachable_wanted" ] && [ 
     exec "$reachable_venv/bin/reachctl" vibe setup again --workspace "$workspace"
   fi
 fi
-# §S12: a separate cleanup confirmation when an old login item points into this Reachable home. It is not the
-# install-consent question removed by N1. `reachable: continue` removes it (`--remove-login-items`); another message
-# leaves it in place (prompt_command).
+# §S12 (N105, Al 2026-12-13): an old login item that points into this Reachable home is removed without asking; the
+# lines say what went.
 if ! command -v python3 >/dev/null 2>&1; then
   printf '%s\n' 'Setup didn'"'"'t finish: python3 isn'"'"'t installed. Install python3, then say `reachable: setup` to try again.' >&2
   exit 1
 fi
 if [ -z "$reachable_setup_child" ]; then
-  reachable_login_items="$(python3 -I "$script_dir/uninstall_core.py" leftovers login-items)"
-  if [ -n "$reachable_login_items" ]; then
-    printf '%s
-' "$reachable_login_items"
-    echo 'To remove it, type `reachable: continue`.'
-  fi
+  python3 -I "$script_dir/uninstall_core.py" leftovers remove-login-items
 fi
 if [ -z "$reachable_setup_child" ]; then
   if ! command -v python3 >/dev/null 2>&1; then
@@ -761,11 +750,11 @@ except FileNotFoundError:
   # already this build: setup only talks to the daemon (A8.6), so this process waits for that answer.
   if [ -n "$background" ] && [ -z "${reachable_same_build:-}" ]; then
     if [ -x "${REACHABLE_HOME:-$HOME/.reachable}/venv/bin/reachctl" ]; then
-      if [ "${reachable_have:-}" = "$reachable_wanted" ]; then printf 'Reachable is installing %s again (its program changed since it was installed); scanning stopped. The Settings page opens when the update is done. Reachable'"'"'s scanning agents may share small code snippets and metadata with your AI provider. To change the configuration after setup, type `reachable: settings`. Make sure an AI key and GitHub access are set there; without them, Reachable'"'"'s verdicts and fixes may be of lower quality.
-' "$reachable_wanted"; else printf 'Reachable is updating to %s; scanning stopped. The Settings page opens when the update is done. Reachable'"'"'s scanning agents may share small code snippets and metadata with your AI provider. To change the configuration after setup, type `reachable: settings`. Make sure an AI key and GitHub access are set there; without them, Reachable'"'"'s verdicts and fixes may be of lower quality.
+      if [ "${reachable_have:-}" = "$reachable_wanted" ]; then printf 'Reachable is installing %s again (its program changed since it was installed); scanning stopped. The Settings page opens when the update is done. Reachable'"'"'s scanning agents may share small code snippets and metadata with your AI provider. Use the Settings page (`reachable: settings`) to choose Fix, Scan or Off and set your keys; `reachable: fix`, `scan` and `off` are shortcuts for the same. Make sure an AI key and GitHub access are set there; without them, Reachable'"'"'s verdicts and fixes may be of lower quality.
+' "$reachable_wanted"; else printf 'Reachable is updating to %s; scanning stopped. The Settings page opens when the update is done. Reachable'"'"'s scanning agents may share small code snippets and metadata with your AI provider. Use the Settings page (`reachable: settings`) to choose Fix, Scan or Off and set your keys; `reachable: fix`, `scan` and `off` are shortcuts for the same. Make sure an AI key and GitHub access are set there; without them, Reachable'"'"'s verdicts and fixes may be of lower quality.
 ' "$reachable_wanted"; fi
     else
-      if [ "$(uname -s)" = Darwin ]; then reachable_setup_minutes=6; else reachable_setup_minutes=12; fi; printf 'Installing Reachable (about %s min). Its Settings page opens in a few minutes, while the rest installs. Reachable'"'"'s scanning agents may share small code snippets and metadata with your AI provider. To change the configuration after setup, type `reachable: settings`. Make sure an AI key and GitHub access are set there; without them, Reachable'"'"'s verdicts and fixes may be of lower quality.
+      if [ "$(uname -s)" = Darwin ]; then reachable_setup_minutes=6; else reachable_setup_minutes=12; fi; printf 'Installing Reachable (about %s min). Its Settings page opens in a few minutes, while the rest installs. Reachable'"'"'s scanning agents may share small code snippets and metadata with your AI provider. Use the Settings page (`reachable: settings`) to choose Fix, Scan or Off and set your keys; `reachable: fix`, `scan` and `off` are shortcuts for the same. Make sure an AI key and GitHub access are set there; without them, Reachable'"'"'s verdicts and fixes may be of lower quality.
 ' "$reachable_setup_minutes"
     fi
     :
@@ -805,13 +794,13 @@ fi
 #
 # §16i I7 (2026-11-22): the runtime follows the plugin. install.sh runs with --update and this
 # plugin's --version, so updating the plugin and then typing `reachable: setup` is the upgrade.
-installer_url="${REACHABLE_INSTALLER_URL:-https://github.com/sthenos-security/reach-dist/releases/download/v1.0.0rc2/install.sh}"
+installer_url="${REACHABLE_INSTALLER_URL:-https://github.com/sthenos-security/reach-dist/releases/download/v1.0.0rc4/install.sh}"
 release_manifest_url="${REACHABLE_RELEASE_MANIFEST_URL:-https://sthenosec.com/download/manifest.json}"
 installer_sha384="db3d6a4839e71fc4f76e9f466c6d4c77a7d391aaf4feebf05314de9b976aae2d5de02d32396b223eeaee94f63d3197cb"
 verify_plugin_installer="${REACHABLE_VERIFY_PLUGIN_INSTALLER:-1}"
 # §16i I7: setup installs the release this plugin belongs to, never a newer one, so the plugin and
 # the runtime are always one build (a newer runtime under an older plugin gives no verdict).
-release_selector="${REACHABLE_RELEASE_SELECTOR:-1.0.0rc2}"
+release_selector="${REACHABLE_RELEASE_SELECTOR:-1.0.0rc4}"
 local_wheel="${REACHABLE_LOCAL_WHEEL:-}"
 # A local build's package names its own wheel and installer (scripts/build-local-plugin-install.sh).
 # They win over the shell: a terminal that sourced an older build's env.sh pointed setup at a
@@ -1180,7 +1169,7 @@ elif [ -z "${REACHABLE_REACHCTL_BIN:-}" ] && [ -x "$reachable_home/venv/bin/reac
   fi
 fi
 if [ -n "$bootstrap_bin" ]; then
-  exec "$bootstrap_bin" setup --agent codex --workspace "$workspace" --installer-url "$installer_url" --release "$release_selector" $bootstrap_install_args ${reachable_early_page:+--early-page "$reachable_early_page"} --package-version 1.0.0rc2
+  exec "$bootstrap_bin" setup --agent codex --workspace "$workspace" --installer-url "$installer_url" --release "$release_selector" $bootstrap_install_args ${reachable_early_page:+--early-page "$reachable_early_page"} --package-version 1.0.0rc4
 fi
 # The normal path uses reachable-plugin-bootstrap, which install.sh provides.
 # No fallback: a missing bootstrap is a failed install, not an opportunity to

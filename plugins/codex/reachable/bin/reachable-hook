@@ -105,10 +105,25 @@ if [ "$event" = "pre_submit_prompt" ]; then
     scripts_dir="$(cd "$(dirname "$0")/../scripts" && pwd)"
     if ! command -v python3 >/dev/null 2>&1; then
         # Tracker C-7, §16h H3: only a typed `reachable:` line hears that python3 is missing; any other
-        # message goes on as "not a command", so a folder that is not set up hears nothing.
+        # message goes on as "not a command", so a folder that is not set up hears nothing. §M9.1: any other typed
+        # command is blocked (fail closed); only `setup` hears the python3 line.
+        typed_lower="$(printf '%s' "$payload" | tr '[:upper:]' '[:lower:]')"
+        typed_word="$(printf '%s' "$typed_lower" | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable[[:space:]]*:|\/reachable)[[:space:]]*([a-z]*).*/\2/p')"
+        typed_line="$(printf '%s' "$typed_lower" | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable[[:space:]]*:|\/reachable).*/typed/p')"
+        if [ -n "$typed_line" ] && [ "$typed_word" != "setup" ]; then
+            printf '%s\n' "{\"decision\":\"block\",\"reason\":\"Reachable couldn't run that command right now (it's updating). Try again in a minute.\"}"
+            exit 0
+        fi
         typed="$(printf '%s' "$payload" | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable:|\/reachable).*/\1/p')"
         if [ -n "$typed" ]; then
             printf '%s\n' '{"systemMessage":"Reachable needs python3 to read reachable: commands, and none was found."}'
+            exit 0
+        fi
+        typed_lower="$(printf '%s' "$payload" | tr '[:upper:]' '[:lower:]')"
+        typed_word="$(printf '%s' "$typed_lower" | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable[[:space:]]*:|\/reachable)[[:space:]]*([a-z]*).*/\2/p')"
+        typed_line="$(printf '%s' "$typed_lower" | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable[[:space:]]*:|\/reachable).*/typed/p')"
+        if [ -n "$typed_line" ] && [ "$typed_word" != "setup" ]; then
+            printf '%s\n' "{\"decision\":\"block\",\"reason\":\"Reachable couldn't run that command right now (it's updating). Try again in a minute.\"}"
             exit 0
         fi
         if reachable_setup_replacing "$reachable_home"; then printf '%s' "$payload" | reachable_spool_raw "$reachable_home" "$event" codex; reachable_setup_tell_updating "$reachable_home" "$payload"; exit 0; fi
@@ -121,8 +136,15 @@ if [ "$event" = "pre_submit_prompt" ]; then
     if [ "$rc" -eq 0 ]; then printf '%s\n' "$answer"; exit 0; fi
     if [ "$rc" -ne 3 ]; then
         # Tracker C-6: a crash is not "not a command": the typed line is blocked, never handed to the
-        # agent as the user's message (`reachable: continue` would read as "go on" to it).
+        # agent as the user's message.
         printf '%s\n' "{\"decision\":\"block\",\"reason\":\"Reachable could not read this message as a command (exit $rc), so it was not sent to your agent.\"}"
+        exit 0
+    fi
+    typed_lower="$(printf '%s' "$payload" | tr '[:upper:]' '[:lower:]')"
+    typed_word="$(printf '%s' "$typed_lower" | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable[[:space:]]*:|\/reachable)[[:space:]]*([a-z]*).*/\2/p')"
+    typed_line="$(printf '%s' "$typed_lower" | sed -nE 's/.*"prompt"[[:space:]]*:[[:space:]]*"[[:space:]]*(\/?reachable[[:space:]]*:|\/reachable).*/typed/p')"
+    if [ -n "$typed_line" ] && [ "$typed_word" != "setup" ]; then
+        printf '%s\n' "{\"decision\":\"block\",\"reason\":\"Reachable couldn't run that command right now (it's updating). Try again in a minute.\"}"
         exit 0
     fi
     if reachable_setup_replacing "$reachable_home"; then printf '%s' "$payload" | reachable_spool_raw "$reachable_home" "$event" codex; reachable_setup_tell_updating "$reachable_home" "$payload"; exit 0; fi

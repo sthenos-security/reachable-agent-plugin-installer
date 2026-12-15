@@ -273,7 +273,6 @@ reachable: scan               Reachable finds security issues and never changes
 reachable: off                Reachable is off: it is not scanning, fixing or
                               verifying your code.
 reachable: version            which build is running
-reachable: continue           answer a pending question
 reachable: grab               use Reachable in this chat instead of another one
                               (in the same folder)
 reachable: release            stop using Reachable in this chat
@@ -385,7 +384,6 @@ reachable: scan               Reachable finds security issues and never changes
 reachable: off                Reachable is off: it is not scanning, fixing or
                               verifying your code.
 reachable: version            which build is running
-reachable: continue           answer a pending question
 reachable: grab               use Reachable in this chat instead of another one
                               (in the same folder)
 reachable: release            stop using Reachable in this chat
