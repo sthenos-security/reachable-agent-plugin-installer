@@ -296,15 +296,14 @@ if [ -z "${PYTHON:-}" ] && [ -x "$reachable_home/venv/bin/python" ]; then
   export PYTHON
 fi
 bootstrap_bin="${REACHABLE_BOOTSTRAP_BIN:-}"
-if [ -n "$bootstrap_bin" ]; then
-  if ! "$bootstrap_bin" --help >/dev/null 2>&1; then
-    echo "Configured REACHABLE bootstrap is not healthy: $bootstrap_bin" >&2
-    exit 1
-  fi
-elif [ -z "${REACHABLE_REACHCTL_BIN:-}" ] && [ -x "$reachable_home/venv/bin/reachable-plugin-bootstrap" ]; then
-  if "$reachable_home/venv/bin/reachable-plugin-bootstrap" --help >/dev/null 2>&1; then
-    bootstrap_bin="$reachable_home/venv/bin/reachable-plugin-bootstrap"
-  fi
+if [ -z "$bootstrap_bin" ] && [ -z "${REACHABLE_REACHCTL_BIN:-}" ] \
+    && [ -x "$reachable_home/venv/bin/reachable-plugin-bootstrap" ]; then
+  bootstrap_bin="$reachable_home/venv/bin/reachable-plugin-bootstrap"
+fi
+if [ -n "$bootstrap_bin" ] && ! reachable_health="$("$bootstrap_bin" health 2>&1)"; then
+  echo "REACHABLE: the runtime cannot be used ($bootstrap_bin): $(printf '%s\n' "$reachable_health" | tail -n 1)" >&2
+  echo "  Say \`reachable: setup\` to install it again." >&2
+  exit 1
 fi
 if [ -n "$bootstrap_bin" ]; then
   exec "$bootstrap_bin" repair --agent codex --workspace "$workspace" "$@"

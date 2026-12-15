@@ -317,4 +317,4 @@ if [ -z "$reachctl_bin" ]; then
   echo "Reachable isn't set up for $(basename "$workspace"). Say \`reachable: setup\`."
   exit 0
 fi
-exec "$reachctl_bin" vibe version --plugin-version 1.0.0rc4 --host Codex
+exec "$reachctl_bin" vibe version --plugin-version 1.0.0rc6 --host Codex

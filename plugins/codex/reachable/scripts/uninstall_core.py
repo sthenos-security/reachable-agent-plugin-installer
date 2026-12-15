@@ -3105,14 +3105,64 @@ def remove_login_items(home: Path, reachable_home: Path) -> List[str]:
     return said
 
 
+#: What a malformed Codex catalog raises when read (a list where a dict was, a path that is not a string).
+_CATALOG_UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError)
+
+LEFTOVER_CODEX_CATALOG_UNREADABLE = (
+    "Reachable can't read Codex's plugin list ({path}), so setup stopped and nothing "
+    "was changed. Fix that file, then type `reachable: setup` again."
+)
+
+
+class CodexCatalogUnreadable(Exception):
+    """The personal catalog that says which Codex cache copy is this install can't be read (§16d D9: said, no
+    traceback, the check is not skipped)."""
+
+
+def codex_this_install(home: Path, package_root: Path) -> set[Path]:
+    """The folders of the one Codex plugin this package is (`reachable@<marketplace>`), resolved.
+
+    `codex plugin add reachable@personal` copies the personal catalog's source folder (the installer writes
+    ~/.agents/plugins/plugins/reachable and lists it in ~/.agents/plugins/marketplace.json) into
+    ~/.codex/plugins/cache/personal/reachable/<version>/. Source and cache copy are one plugin to Codex, so neither
+    is "another Reachable" to the other (rc4 G17: setup from the source stopped on its own cache copy). A copy from
+    any other marketplace, or another folder in the catalog's plugins folder, is still another install (§S12).
+    """
+    me = package_root.resolve()
+    ours = {me}
+    cache = (home / ".codex" / "plugins" / "cache").resolve()
+    marketplaces = set()
+    if me.is_relative_to(cache) and len(me.relative_to(cache).parts) == 3:
+        marketplaces.add(me.relative_to(cache).parts[0])
+    catalog = home / ".agents" / "plugins" / "marketplace.json"
+    if catalog.is_file():
+        try:
+            document = json.loads(catalog.read_text(encoding="utf-8"))
+            name = document.get("name", "personal")
+            sources = {
+                (home / entry["source"]["path"]).resolve()
+                for entry in document["plugins"]
+                if entry.get("name") == "reachable" and our_codex_catalog_entry(entry, home)
+            }
+        except _CATALOG_UNREADABLE as exc:
+            raise CodexCatalogUnreadable(catalog) from exc
+        if me in sources:
+            marketplaces.add(name)
+        if name in marketplaces:
+            ours |= sources
+    for marketplace in marketplaces:
+        ours |= {folder.resolve() for folder in (cache / marketplace / "reachable").glob("*")}
+    return ours
+
+
 def other_installs(home: Path, agent: str, package_root: Path, globs: List[str]) -> List[Path]:
     """§S12: another Reachable plugin package this agent loads (its plugin folders), other than this one."""
-    me = package_root.resolve()
+    me = codex_this_install(home, package_root) if agent == "codex" else {package_root.resolve()}
     found = []
     for pattern in globs:
         for folder in sorted(home.glob(pattern)):
             marker = folder / "reachable-plugin.json"
-            if not marker.is_file() or folder.resolve() == me:
+            if not marker.is_file() or folder.resolve() in me:
                 continue
             if json.loads(marker.read_text(encoding="utf-8")).get("agent") == agent:
                 found.append(folder)
@@ -3135,7 +3185,11 @@ def leftovers_main(argv: List[str]) -> int:
     env = os.environ
     reachable_home = Path(env["REACHABLE_HOME"]).expanduser() if env.get("REACHABLE_HOME") else home / ".reachable"
     if args.step == "other-installs":
-        found = other_installs(home, args.agent, Path(args.package_root), args.glob)
+        try:
+            found = other_installs(home, args.agent, Path(args.package_root), args.glob)
+        except CodexCatalogUnreadable as exc:
+            print(LEFTOVER_CODEX_CATALOG_UNREADABLE.format(path=exc.args[0]))
+            return 1
         for folder in found:
             print(LEFTOVER_OTHER_INSTALL.format(agent=args.agent_name, where=folder, command=f"rm -rf {folder}"))
         return 1 if found else 0
