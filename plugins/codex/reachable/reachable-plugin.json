@@ -60,11 +60,11 @@
     },
     "publisher": "Sthenos Security, Inc.",
     "schema_version": 1,
-    "version": "1.0.0rc6"
+    "version": "1.0.0rc7"
   },
-  "content_hash": "db2f9365ff20351733bf722a01aef0bda139866a1627c3de3f64653352b2ae50",
+  "content_hash": "463fb4ca1f29461a972e5d405077953d4b2d5571bae0db504f6528b9107a2058",
   "content_manifest": "reachable-skill-manifest.json",
   "package": "reachable-codex-adapter",
   "schema_version": 1,
-  "version": "1.0.0rc6"
+  "version": "1.0.0rc7"
 }

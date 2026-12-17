@@ -855,7 +855,14 @@ def _run_command(command: Command, payload: dict, scripts_dir: Path, *, timeout:
     except subprocess.TimeoutExpired as exc:
         print(f"prompt_command: {command.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 0, f"`reachable: {command.name}` didn't answer within {int(timeout)} s. Type it again."
-    text = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
+    if done.returncode == 0:
+        # A command that succeeded answers with its stdout; its stderr is diagnostics for the hook's log, never the
+        # user's answer (rc6 uninstall relayed internal log lines to the chat).
+        if done.stderr.strip():
+            print(f"prompt_command: {command.name}: stderr: {done.stderr.strip()}", file=sys.stderr)
+        text = done.stdout.strip()
+    else:
+        text = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
     if done.returncode != 0 and not text:
         text = COMMAND_FAILED.format(command=command.name, code=done.returncode)
     if command.name == "uninstall" and done.returncode == 0:
