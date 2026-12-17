@@ -1,7 +1,7 @@
 ---
 name: reachable
 description: Use REACHABLE to set up, show status, open Settings, or explain help for local vibe-coding security remediation from Codex.
-version: 1.0.0rc7
+version: 1.0.0rc8
 ---
 
 # REACHABLE
@@ -163,4 +163,4 @@ When the user asks what MCP exposes, summarize these tools:
 Use the packaged command wrappers internally for execution, but keep user-facing
 responses centered on `reachable: ...` commands rather than shell paths.
 
-Version: 1.0.0rc7
+Version: 1.0.0rc8

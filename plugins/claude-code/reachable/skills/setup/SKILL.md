@@ -1,7 +1,7 @@
 ---
 name: "setup"
 description: "Sthenos Security Reachable setup. Use when the user asks to set up the reachable security plugin; do not treat reachable as a repository name."
-version: 1.0.0rc7
+version: 1.0.0rc8
 ---
 
 # reachable: setup
