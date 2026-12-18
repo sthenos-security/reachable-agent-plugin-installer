@@ -1,8 +1,8 @@
 ---
 user-invocable: false
 name: reachable
-description: Use REACHABLE to set up, show status, open Settings, or explain help for local vibe-coding security remediation from Claude Code. Also use when the Stop hook says Reachable is keeping this chat connected.
-version: 1.0.0rc8
+description: Use REACHABLE to set up, show status, open Settings, undo Reachable's fixes, or explain help for local vibe-coding security remediation from Claude Code. Also use when the Stop hook says Reachable is keeping this chat connected.
+version: 1.0.0rc9
 ---
 
 If the user's whole message is a `reachable:` command, Reachable's prompt hook normally
@@ -119,7 +119,8 @@ AGENT-CLI-BOUNDARY §5):
   "Fixing is off; say `reachable: fix` to turn it back on."
 - "what did it find?", "is it working?", "status": `reachable: status`.
 - "show the problems", "what's wrong with my code?": `reachable: findings`.
-- "undo", "undo that", "put it back": the user's agent reverts its own change; Reachable has no undo.
+- "undo the Reachable fixes", "undo", "undo that", "put it back": Reachable has no undo command.
+  If the user asks to undo Reachable's fixes: first list the fixes you will undo (issue, file, line) and ask once; then undo only those edits, never `git checkout` or `git restore` of whole files.
 - "remediate", "allow fixes": say "Type `reachable: fix`." Run nothing.
 - "stop", "turn Reachable off", "off": say "Type `reachable: off`." Run nothing.
 - "start", "turn Reachable on", "on": say "Type `reachable: fix` or `reachable: scan`." Run nothing.
@@ -184,4 +185,4 @@ When the user asks what MCP exposes, summarize these tools:
 Use the packaged command wrappers internally for execution, but keep user-facing
 responses centered on `reachable: ...` commands rather than shell paths.
 
-Version: 1.0.0rc8
+Version: 1.0.0rc9
