@@ -71,7 +71,7 @@ Prefer a structured API wherever a string would otherwise be interpreted:
 | shell / process execution | argument array, no shell interpretation |
 | HTML / templates | auto-escaping template engine |
 | filesystem path | path join + canonicalize + containment check |
-| outbound URL | structured URL builder, validated host |
+| outbound URL | URL built from a fixed allowlisted host (§6) |
 | deserialization | schema-validated data formats over object reconstruction |
 | XML parsing | a parser with external entities and DTD resolution disabled |
 | interpreter (`eval`, `exec`, dynamic import) | a lookup table or explicit dispatch |
@@ -116,18 +116,22 @@ If you cannot establish that a path is contained, deny. Inability to prove safet
 
 ## 6. Outbound requests and SSRF
 
-When any part of a destination URL is influenced by input:
+When any part of a destination URL is influenced by input, the one fix is REACHABLE's
+`ssrf_static_allowlist` contract, in every language and for every HTTP client:
 
-- validate the scheme against what the feature actually needs;
-- validate the host against product policy, not an invented policy;
-- decide explicitly whether redirects are followed, and re-validate the target if so;
-- set a timeout on every outbound call;
-- remember that DNS resolution can point a permitted-looking hostname at an internal address, so
-  host allowlisting alone is not always sufficient.
+- in the function that sends the request, the allowed hosts are a constant or a fixed map/set in the
+  code (never read from the request, never a pattern);
+- the input is looked up in it, or checked for membership with an early return that refuses;
+- the URL passed to the client is built from the allowlisted entry with a constant `https` scheme,
+  never from the input string;
+- redirects are refused, and every outbound call has a timeout.
 
-Important restraint: **do not invent an allowlist.** If the product's purpose is to fetch arbitrary
-user-supplied URLs, an allowlist breaks it. Preserve the product's semantics and note the concern
-instead.
+None of these is a fix: requiring `https://`; checking the URL or hostname format; a deny-list of
+private, loopback or metadata ranges; comparing the input to constants and then sending the input;
+a check in another function; deleting the endpoint or the fetch; a constant or "fetch disabled" stub.
+
+If the product's purpose is to fetch arbitrary URLs, so no fixed list can be named from the code and
+its configuration, do not fall back to any of the above: report `NOT_FIXED` with that reason.
 
 ## 7. Preserve existing controls
 
@@ -167,9 +171,13 @@ absence of a positive authorization decision is a denial.
 
 ## 10. Minimality
 
-Secure coding is not a license for unrelated work. Do not add input validation the product has no
-requirement for, do not introduce allowlists that change behavior, do not wrap working code in
-defensive error handling, and do not refactor for "hardening" when you were asked to add a feature.
+Secure coding is not a license for unrelated work. Without a reported finding, do not add input
+validation or allowlists that change behavior, do not wrap working code in defensive error handling,
+and do not refactor for "hardening" when you were asked to add a feature.
+
+A REACHABLE remediate directive for a reported finding is the requirement: the validation, allowlist
+or check its fix contract names (validated command arguments, the fixed destination allowlist of §6,
+the allowlisted keys copied into a fresh object) is the fix, not an extra.
 
 Every unnecessary defensive edit is a maintenance cost and a possible new bug, and REACHABLE
 measures those edits.

@@ -94,7 +94,10 @@ def is_reachable_package_dir(path: Path) -> bool:
 NO_MCP_SERVER = "No MCP server named"
 
 
-def run_host_cli(step: str, argv: List[str], *, timeout: float, cwd: Optional[Path] = None) -> str:
+def run_host_cli(step: str, argv: List[str], *, timeout: float, cwd: Path) -> str:
+    """Run a host CLI in `cwd`, never in the caller's folder: the uninstall deletes folders in the Reachable home, and a
+    chat's shell may stand in one (rc9 tester 2026-12-18: `claude plugin marketplace list --json` from a deleted
+    ~/.reachable/transient/vibe/<app>/ai-rules exited 1, "The current directory no longer exists")."""
     result = subprocess.run(argv, capture_output=True, text=True, cwd=cwd, timeout=timeout)
     if result.returncode != 0:
         raise FullUninstallError(
@@ -125,20 +128,18 @@ def claude_cli(home: Path) -> Optional[str]:
                 marked_marketplace = True
                 break
     marked_registry = False
+    found_id = "reachable@reachable-local"  # B7 M-e: the remedy names the id the registry holds, when it holds one
     if registry.is_file():
         try:
             document = json.loads(registry.read_text(encoding="utf-8"))
             plugins = document.get("plugins", {})
             for plugin_id, installs in plugins.items():
-                if plugin_id in CLAUDE_PLUGIN_IDS:
-                    marked_registry = True
-                    break
-                if any(
+                if plugin_id in CLAUDE_PLUGIN_IDS or any(
                     is_reachable_package_dir(Path(entry.get("installPath", "")))
                     for entry in installs
                     if isinstance(entry, dict)
                 ):
-                    marked_registry = True
+                    marked_registry, found_id = True, plugin_id
                     break
         except (OSError, ValueError, AttributeError, TypeError) as exc:
             raise FullUninstallError("claude code plugin", f"cannot inspect {registry}: {exc}") from exc
@@ -151,9 +152,90 @@ def claude_cli(home: Path) -> Optional[str]:
             f"{registry if marked_registry else marketplaces} has REACHABLE plugin evidence but "
             "the `claude` CLI is not on PATH, so the "
             "REACHABLE plugin cannot be unregistered; run "
-            "`claude plugin uninstall reachable@reachable-local` from a shell that has it",
+            f"`claude plugin uninstall {found_id}` from a shell that has it",
         )
     return claude
+
+
+def _claude_registry_names_ours(registry: Path) -> bool:
+    """B7 M1: `installed_plugins.json` names our plugin id or a marked package dir. A record that cannot be read
+    counts as ours (the agent stays present: the safe side)."""
+    try:
+        plugins = json.loads(registry.read_text(encoding="utf-8")).get("plugins", {})
+        return any(plugin_id in CLAUDE_PLUGIN_IDS
+                   or any(is_reachable_package_dir(Path(entry.get("installPath", "")))
+                          for entry in installs if isinstance(entry, dict))
+                   for plugin_id, installs in plugins.items())
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        print(f"Reachable could not read {registry} ({type(exc).__name__}: {exc}); it counts Claude Code's plugin "
+              "as installed.", file=sys.stderr)
+        return True
+
+
+_CODEX_PLUGIN_TABLE = re.compile(r'^\s*\[plugins\."reachable@[^"]*"\]', re.MULTILINE)
+
+
+def _codex_config_names_ours(config: Path) -> bool:
+    """B7 M1: `~/.codex/config.toml` holds the `[plugins."reachable@<marketplace>"]` table Codex writes on enable. A
+    file that cannot be read counts as ours (the agent stays present)."""
+    try:
+        return bool(_CODEX_PLUGIN_TABLE.search(config.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Reachable could not read {config} ({type(exc).__name__}: {exc}); it counts Codex's plugin as "
+              "installed.", file=sys.stderr)
+        return True
+
+
+def _claude_settings_enable_ours(settings: Path) -> bool:
+    """B7 C10: a settings scope holding `"reachable@<marketplace>": true` under `enabledPlugins` loads our plugin with no
+    install (local-path marketplace; a git one after `/reload-plugins`). A file that cannot be read counts as ours."""
+    try:
+        enabled = json.loads(settings.read_text(encoding="utf-8")).get("enabledPlugins") or {}
+        return any(enabled.get(plugin_id) is True for plugin_id in enabled if str(plugin_id).startswith("reachable@"))
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        print(f"Reachable could not read {settings} ({type(exc).__name__}: {exc}); it counts Claude Code's plugin "
+              "as installed.", file=sys.stderr)
+        return True
+
+
+#: B7 C10: the Claude Code settings scopes both readers visit (this module and the hook launcher's sh copy): (where,
+#: file name); "user" is `~/.claude` (`$CLAUDE_CONFIG_DIR` in the launcher), "project" a set-up app's `.claude` (the
+#: launcher's own project folder).
+CLAUDE_SETTINGS_SCOPES: Tuple[Tuple[str, str], ...] = (
+    ("user", "settings.json"), ("user", "settings.local.json"),
+    ("project", "settings.json"), ("project", "settings.local.json"),
+)
+#: The launcher's sh copy of `_claude_settings_enable_ours` (ERE over the file with newlines made spaces): our id set
+#: `true` inside the `enabledPlugins` object.
+CLAUDE_ENABLED_SHELL = r'"enabledPlugins"[[:space:]]*:[[:space:]]*\{[^}]*"reachable@[^"]*"[[:space:]]*:[[:space:]]*true'
+
+
+def claude_settings_files(home: Path, workspaces: Tuple[Path, ...] = ()) -> List[Path]:
+    """Every Claude Code settings scope Reachable can see from files (`CLAUDE_SETTINGS_SCOPES`): the user's, and each
+    set-up app's project and local files."""
+    user = home / ".claude"
+    return [(user if where == "user" else Path(w) / ".claude") / name
+            for where, name in CLAUDE_SETTINGS_SCOPES for w in ((None,) if where == "user" else workspaces)]
+
+
+def host_registers_our_plugin(agent: str, home: Path, workspaces: Tuple[Path, ...] = ()) -> bool:
+    """B7 M1: whether the host's own plugin record FILE names our plugin, read from the file, never the host's CLI.
+    Only Claude Code and Codex keep such a record; every other agent's plugin is its marked package dir.
+
+    B7 C10 (M1 tightened): a marketplace clone or catalog entry with no installed plugin runs nothing, so it does not
+    count. Claude Code: `installed_plugins.json`, or our plugin set `true` under `enabledPlugins` in any scope."""
+    if agent == "claude_code":
+        registry = home / ".claude" / "plugins" / "installed_plugins.json"
+        if registry.exists() and _claude_registry_names_ours(registry):
+            return True
+        return any(_claude_settings_enable_ours(path) for path in claude_settings_files(home, workspaces)
+                   if path.exists())
+    if agent == "codex":
+        config = home / ".codex" / "config.toml"
+        if config.exists() and _codex_config_names_ours(config):
+            return True
+        return bool(codex_marketplaces_with_ours(home))
+    return False
 
 
 def holds_only_our_packages(entry: Path) -> bool:
@@ -171,6 +253,33 @@ def holds_only_our_packages(entry: Path) -> bool:
     return bool(nested) and all(is_reachable_package_dir(child) for child in nested)
 
 
+def marketplace_clone_dirs(agent: str, home: Path) -> Tuple[Path, ...]:
+    """B7 C10: our marketplace registration's own files, a machine piece (kept until the plugin-owned last copy, removed
+    then with the registration): Claude Code's marketplace checkouts under ~/.claude/plugins/marketplaces/ that hold
+    only our packages, and the package Codex's personal catalog (~/.agents/plugins/marketplace.json) points at. They run
+    nothing, so they never make the agent present."""
+    if agent == "claude_code":
+        root = home / ".claude" / "plugins" / "marketplaces"
+        found = []
+        for marketplace in sorted(root.iterdir()) if root.is_dir() else ():
+            plugins = marketplace / "plugins"
+            children = [child for child in plugins.iterdir() if child.is_dir()] if plugins.is_dir() else []
+            if children and all(holds_only_our_packages(child) for child in children):
+                found.append(marketplace)
+        return tuple(found)
+    if agent == "codex":
+        package = home / ".agents" / "plugins" / "plugins" / "reachable"
+        return (package,) if is_reachable_package_dir(package) else ()
+    return ()
+
+
+#: B7 C10: our marketplace registration kept (not the last copy, or a terminal-owned last copy), named under details.
+CLAUDE_MARKETPLACE_KEPT = ("claude code marketplace {name} -- kept: it is where Reachable's plugin installs from and "
+                           "runs nothing; remove it with `claude plugin marketplace remove {name}`")
+CODEX_CATALOG_KEPT = ("codex marketplace entry in {path} -- kept: it is where Reachable's plugin installs from and runs "
+                      "nothing; remove it by deleting the `reachable` entry from {path} and the folder {package}")
+
+
 def our_claude_marketplaces(*, home: Path, timeout: float) -> List[Tuple[str, Path]]:
     """(name, install location) of every Claude Code marketplace holding only our plugins.
 
@@ -184,7 +293,8 @@ def our_claude_marketplaces(*, home: Path, timeout: float) -> List[Tuple[str, Pa
         return []
     ours: List[Tuple[str, Path]] = []
     listing = json.loads(
-        run_host_cli("claude code plugin", [claude, "plugin", "marketplace", "list", "--json"], timeout=timeout)
+        run_host_cli("claude code plugin", [claude, "plugin", "marketplace", "list", "--json"], timeout=timeout,
+                     cwd=home)
     )
     for marketplace in listing:
         location = Path(marketplace["installLocation"])
@@ -195,7 +305,9 @@ def our_claude_marketplaces(*, home: Path, timeout: float) -> List[Tuple[str, Pa
     return ours
 
 
-def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List[str]:
+def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float, keep_marketplaces: bool = False) -> List[str]:
+    """U3 step 3 for Claude Code. `keep_marketplaces` (B7 C10): our marketplace registration is a machine piece; an
+    uninstall that keeps the machine keeps it and names it with its removal command."""
     step = "claude code plugin"
     claude = claude_cli(home)
     if claude is None:
@@ -204,7 +316,7 @@ def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List
     # Before the uninstall: a directory-source marketplace lives outside
     # ~/.claude, so once installed_plugins.json drops us nothing names it.
     marketplaces = our_claude_marketplaces(home=home, timeout=timeout)
-    plugins = json.loads(run_host_cli(step, [claude, "plugin", "list", "--json"], timeout=timeout))
+    plugins = json.loads(run_host_cli(step, [claude, "plugin", "list", "--json"], timeout=timeout, cwd=home))
     for plugin in plugins:
         if plugin["id"] not in CLAUDE_PLUGIN_IDS:
             if "installPath" not in plugin and str(plugin["id"]).rpartition("@")[2] == "builtin":
@@ -220,7 +332,7 @@ def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List
             if not is_reachable_package_dir(Path(plugin["installPath"])):
                 continue
         scope = plugin["scope"]
-        cwd: Optional[Path] = None
+        cwd = home
         if scope in ("project", "local"):
             if "projectPath" not in plugin:
                 raise FullUninstallError(
@@ -228,6 +340,13 @@ def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List
                     f"{plugin['id']} is installed at {scope} scope with no projectPath in `claude plugin list --json`",
                 )
             cwd = Path(plugin["projectPath"])
+            why = ("no longer exists" if not cwd.is_dir() else
+                   "can't be entered (no permission)" if not os.access(cwd, os.X_OK) else None)
+            if why:
+                # Claude Code reads a project's plugins from that folder: with no folder to ask it in, asking again
+                # can never succeed. Named, and the uninstall goes on.
+                removed.append(PROJECT_PLUGIN_KEPT.format(plugin=plugin["id"], scope=scope, path=cwd, why=why))
+                continue
         elif scope != "user":
             raise FullUninstallError(step, f"{plugin['id']} has unknown scope {scope!r}")
         if act:
@@ -235,10 +354,35 @@ def remove_claude_code_plugins(*, home: Path, act: bool, timeout: float) -> List
         removed.append(f"claude code plugin {plugin['id']} ({scope})")
 
     for name, _location in marketplaces:
+        if keep_marketplaces:
+            removed.append(CLAUDE_MARKETPLACE_KEPT.format(name=name))
+            continue
         if act:
-            run_host_cli(step, [claude, "plugin", "marketplace", "remove", name], timeout=timeout)
+            run_host_cli(step, [claude, "plugin", "marketplace", "remove", name], timeout=timeout, cwd=home)
         removed.append(f"claude code marketplace {name}")
     return removed
+
+
+def remove_claude_code_marketplaces(*, home: Path, act: bool, timeout: float) -> List[str]:
+    """B7 C10: the machine piece alone (plugin-owned last copy): our Claude Code marketplaces, through the host CLI.
+    Evidence with no `claude` on PATH stops here (U4), as for plugins."""
+    claude = claude_cli(home)
+    if claude is None:
+        return []
+    removed: List[str] = []
+    for name, _location in our_claude_marketplaces(home=home, timeout=timeout):
+        if act:
+            run_host_cli("claude code marketplace", [claude, "plugin", "marketplace", "remove", name],
+                         timeout=timeout, cwd=home)
+        removed.append(f"claude code marketplace {name}")
+    return removed
+
+
+#: A project- or local-scope registration whose project folder no longer exists or can't be entered (reviews of
+#: 9ec1609ab D2 and 750d88da2).
+PROJECT_PLUGIN_KEPT = ("claude code plugin {plugin} ({scope}) -- kept: it is registered for {path}, which {why}, so "
+                       "Claude Code cannot be asked to remove it there. Once that folder can be opened, run "
+                       "`claude plugin uninstall {plugin} --scope {scope}` in it.")
 
 
 #: The Codex marketplaces our plugin is installed from: the curl installer's
@@ -262,7 +406,10 @@ def codex_marketplaces_with_ours(home: Path) -> List[str]:
     ]
 
 
-def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: EditText) -> List[str]:
+def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: EditText,
+                         keep_catalog: bool = False) -> List[str]:
+    """U3 step 3 for Codex. `keep_catalog` (B7 C10): our personal-catalog entry is a machine piece; an uninstall that
+    keeps the machine keeps it and names it."""
     step = "codex plugin"
     # The `personal` marketplace file is written by the plugin installer and
     # may list other people's plugins too: only entries pointing at ours count.
@@ -292,7 +439,7 @@ def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: Ed
         for marketplace in to_ask:
             try:
                 listing = json.loads(run_host_cli(
-                    step, [codex, "plugin", "list", "--json", "-m", marketplace], timeout=timeout
+                    step, [codex, "plugin", "list", "--json", "-m", marketplace], timeout=timeout, cwd=home
                 ))
             except FullUninstallError as exc:
                 # Older Codex CLIs can be present without supporting plugin
@@ -310,9 +457,13 @@ def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: Ed
             for plugin in listing["installed"]:
                 if is_reachable_package_dir(Path(plugin["source"]["path"])):
                     if act:
-                        run_host_cli(step, [codex, "plugin", "remove", plugin["pluginId"]], timeout=timeout)
+                        run_host_cli(step, [codex, "plugin", "remove", plugin["pluginId"]], timeout=timeout,
+                                     cwd=home)
                     removed.append(f"codex plugin {plugin['pluginId']}")
-    if ours_listed:
+    if ours_listed and keep_catalog:
+        removed.append(CODEX_CATALOG_KEPT.format(path=marketplace_json,
+                                                 package=home / ".agents" / "plugins" / "plugins" / "reachable"))
+    elif ours_listed:
         if act:
             # Re-read under the file's lock and cut only our entries out of its own text: the file lists other
             # people's plugins, and every other byte stays as it was (backup first, mode kept).
@@ -731,7 +882,9 @@ def _drop_ranges(items: List[Tuple[Optional[str], int, int, Dict[str, Any]]], dr
             ranges.append((items[n][1], items[after][1]))
         else:
             before = max((k for k in kept_idx if k < n), default=None)
-            ranges.append((items[before][2] if before is not None else items[n][1], items[n][2]))
+            # With nothing kept at all, the run starts at the first member, so the commas between dropped members go
+            # too (B7 Hole 1: `hooks` and the read grant both dropped from settings.json left `{ , }`).
+            ranges.append((items[before][2] if before is not None else items[0][1], items[n][2]))
     return ranges
 
 
@@ -1767,8 +1920,131 @@ def kept_note(folder: Path) -> str:
     return f"kept: {held} (delete that folder yourself if you don't need {'it' if len(holds) < 2 else 'them'})"
 
 
+#: The app names Reachable's own folders are named for (`state.APP_NAMES`).
+APP_FOLDER_NAMES = ("reach-vibe", "reach-agent")
+def read_only_uri(path: Path) -> str:
+    """A read-only SQLite URI for one of Reachable's databases. state.db is in WAL mode: with no `-wal` file beside it
+    (the daemon stopped and checkpointed it), a `mode=ro` open must create the `-shm` file and fails ("unable to open
+    database file", measured with macOS's /usr/bin/python3), so the file is opened as immutable, which reads the whole
+    database. With a `-wal` file, `mode=ro` reads it with the WAL."""
+    wal = path.with_name(path.name + "-wal")
+    return f"{path.as_uri()}?mode=ro" if wal.exists() else f"{path.as_uri()}?mode=ro&immutable=1"
+
+
+#: SQLite tables only Reachable's databases have: state.db (`state_db/001_lifecycle.sql`) and install.db (U12).
+_PROVING_TABLES = {"state.db": {"machine", "apps"}, "install.db": {"install", "registrations"}}
+
+
+def _default_reachable_folders(home: Path) -> Tuple[Path, ...]:
+    """The folders Reachable makes when no variable moves them: ~/.reachable, ~/.reachable-cache, and the app folders
+    at the platform's default places. A folder reached only through REACHABLE_HOME, REACH_VIBE_HOME or an XDG
+    variable is not here: such a folder must prove itself (`_holds_a_reachable_database`)."""
+    plain_env = {key: value for key, value in os.environ.items()
+                 if key not in ("REACH_VIBE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                                "XDG_RUNTIME_DIR")}
+    return (home / ".reachable", home / ".reachable-cache",
+            *app_dir_candidates(APP_FOLDER_NAMES, home=home, platform=sys.platform, env=plain_env, uid=os.getuid(),
+                                tmp=tempfile.gettempdir()))
+
+
+def _holds_a_reachable_database(directory: Path, *, sqlite_timeout: float) -> bool:
+    """True when the folder holds state.db or install.db with Reachable's own tables, opened read-only. A file merely
+    named state.db proves nothing."""
+    import sqlite3
+
+    for name, tables in _PROVING_TABLES.items():
+        path = directory / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            with contextlib.closing(sqlite3.connect(read_only_uri(path), uri=True,
+                                                    timeout=sqlite_timeout)) as db:
+                found = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        except sqlite3.DatabaseError as exc:
+            # Not a database, or not one this can read: it proves nothing, and the folder is kept and named.
+            print(f"Reachable could not read {path} as its database ({exc}); it does not prove {directory} is "
+                  "Reachable's.", file=sys.stderr)
+            continue
+        if tables <= found:
+            return True
+    return False
+
+
+#: B7 C1: who installed the runtime. `install_ledger.installed_by` (reach_agent/state_db/037_install_owner.sql).
+OWNER_PLUGIN_SETUP = "plugin_setup"
+OWNER_TERMINAL = "terminal"
+
+
+def runtime_owner(reachable_home: Path, *, sqlite_timeout: float) -> str:
+    """B7 C1 (4): `plugin_setup` only when the oldest ledger row (rows marked `runtime_job` ignored) says
+    `plugin_setup` and no row says `terminal`. Everything else is `terminal`, the side that keeps the runtime: no
+    state.db, an unreadable one, no ledger table or column (an install from before 037), no row, an oldest row with no
+    value, any `terminal` row. state.db is opened read-only, as the delete guard opens it."""
+    import sqlite3
+
+    state_db = reachable_home / "state.db"
+    if not state_db.is_file():
+        return OWNER_TERMINAL
+    try:
+        with contextlib.closing(sqlite3.connect(read_only_uri(state_db), uri=True,
+                                                timeout=sqlite_timeout)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(install_ledger)")}
+            if "installed_by" not in columns:  # no ledger, or a ledger written before 037: no record
+                return OWNER_TERMINAL
+            owners = [row[0] for row in db.execute(
+                "SELECT installed_by FROM install_ledger WHERE installed_by IS NOT 'runtime_job' ORDER BY id")]
+    except sqlite3.DatabaseError as exc:
+        print(f"Reachable could not read who installed it from {state_db} ({exc}); it keeps itself on this computer.",
+              file=sys.stderr)
+        return OWNER_TERMINAL
+    plugin_owned = bool(owners) and owners[0] == OWNER_PLUGIN_SETUP and OWNER_TERMINAL not in owners
+    return OWNER_PLUGIN_SETUP if plugin_owned else OWNER_TERMINAL
+
+
+#: An existing folder the data step may not prove is Reachable's: kept, never deleted (review of 96f8b0f9e).
+FOLDER_NOT_PROVEN = ("{path} -- kept: not proven to be Reachable's (it is not one of Reachable's default folders and "
+                     "holds no state.db or install.db of Reachable's), so nothing in it was deleted. If it is "
+                     "Reachable's, delete it yourself")
+
+
+def _refuse_to_delete_a_home(directory: Path) -> None:
+    """Never `/`, the user's home or a folder that holds it: a REACHABLE_HOME or REACH_VIBE_HOME set to one of them is
+    refused before anything is listed."""
+    target = directory.expanduser().resolve(strict=False)
+    home = Path(os.path.expanduser("~")).resolve(strict=False)
+    if target == Path(target.anchor) or target == home or target in home.parents:
+        raise FullUninstallError(DATA_STEP, f"refused to delete {directory}: it is / or the home folder or holds it, "
+                                            "not a folder of Reachable's. Nothing was deleted by this step")
+
+
+def _proven_reachables(directory: Path, *, sqlite_timeout: float) -> bool:
+    """Only a folder Reachable provably made is deleted (N84; review of 96f8b0f9e): one of its default folders, or one
+    holding Reachable's own state.db or install.db. Never by name or by contents alone."""
+    home = Path(os.path.expanduser("~"))
+    defaults = {path.resolve(strict=False) for path in _default_reachable_folders(home)}
+    return (directory.resolve(strict=False) in defaults
+            or _holds_a_reachable_database(directory, sqlite_timeout=sqlite_timeout))
+
+
+class FolderProof:
+    """Whether each folder is provably Reachable's (`_proven_reachables`), read once per run, the first time it is asked:
+    when the run lists its steps (TP-D6), before any step acts. The run's own steps create install.db in the
+    Reachable home (and delete state.db) before the data step; read again there, the proof would no longer be what the
+    list said: a folder listed as kept would be deleted (U4)."""
+
+    def __init__(self, *, sqlite_timeout: float) -> None:
+        self.sqlite_timeout = sqlite_timeout
+        self._read: Dict[Path, bool] = {}
+
+    def proven(self, directory: Path) -> bool:
+        key = directory.resolve(strict=False)
+        if key not in self._read:
+            self._read[key] = _proven_reachables(directory, sqlite_timeout=self.sqlite_timeout)
+        return self._read[key]
+
+
 def remove_reachable_dirs(
-    dirs: Tuple[Path, ...], *, act: bool, kept: Dict[Path, Tuple[str, ...]], purge: bool = False
+    dirs: Tuple[Path, ...], *, act: bool, kept: Dict[Path, Tuple[str, ...]], proof: FolderProof, purge: bool = False
 ) -> List[str]:
     """REACHABLE_HOME and every other directory REACHABLE owns outright.
 
@@ -1776,11 +2052,18 @@ def remove_reachable_dirs(
     `purge` (amendment v5.4 P10, A3): the user typed the word, so nothing stays: the logs are removed
     with their folder instead of being moved to `~/reachable-logs-<stamp>`, and the audit ledger goes."""
     removed: List[str] = []
+    for directory in dict.fromkeys(dirs):  # every folder is checked before any is touched
+        _refuse_to_delete_a_home(directory)
+    not_proven = {directory for directory in dict.fromkeys(dirs)
+                  if (directory.exists() or directory.is_symlink()) and not proof.proven(directory)}
     seen = set()
     for directory in dirs:
         if directory in seen:
             continue
         seen.add(directory)
+        if directory in not_proven:
+            removed.append(FOLDER_NOT_PROVEN.format(path=directory))
+            continue
         keep = () if purge else kept.get(directory, ())
         if keep and directory.is_dir() and not directory.is_symlink() and any(
             (directory / name).exists() for name in keep
@@ -1826,10 +2109,14 @@ def _keep_logs(directory: Path, *, act: bool) -> List[str]:
     now = time.time()
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)) + f"{int(now % 1 * 1_000_000):06d}Z"
     destination = directory.parent / f"reachable-logs-{stamp}"
-    if act:
-        destination.mkdir()
-        for item in present:
-            shutil.move(str(item), str(destination / item.name))
+    if not act:
+        # The stamp is the time of the move: a listing names no folder that does not exist (rc9 tester 2026-12-18 read
+        # "Logs kept in ~/reachable-logs-<stamp>" after a failed uninstall that never made it).
+        return [f"{item} -- logs to be kept in a new dated reachable-logs folder in {directory.parent}"
+                for item in present]
+    destination.mkdir()
+    for item in present:
+        shutil.move(str(item), str(destination / item.name))
     return [f"{item} -- logs kept in {destination}" for item in present]
 
 
@@ -1871,12 +2158,52 @@ def app_dir_candidates(
     return tuple(sorted({*(base / name for base in bases for name in app_names), *named}))
 
 
+def folders_an_uninstall_deletes(layout: Dict[str, Any], *, home: Path, reachable_home: Path,
+                                 env: Dict[str, str]) -> Tuple[Path, ...]:
+    """Every folder an uninstall deletes or deletes inside: the Reachable home, REACH_VIBE_HOME, Reachable's data and
+    app folders, and every agent's plugin folders (each up to its first wildcard)."""
+    roots: List[Path] = [reachable_home, *(home / rel for rel in layout["data_dirs"])]
+    if env.get("REACH_VIBE_HOME"):
+        roots.append(Path(env["REACH_VIBE_HOME"]).expanduser())
+    roots.extend(app_dir_candidates(tuple(layout["app_names"]), home=home, platform=sys.platform, env=env,
+                                    uid=os.getuid(), tmp=tempfile.gettempdir()))
+    for spec in layout["agents"].values():
+        roots.extend(home / rel.split("*", 1)[0].rstrip("/") for rel in spec["plugin_parent_dirs"])
+    return tuple(dict.fromkeys(roots))
+
+
+def leave_folders_an_uninstall_deletes(layout: Dict[str, Any], *, home: Path, reachable_home: Path,
+                                       env: Dict[str, str]) -> Optional[Path]:
+    """An uninstall must not run in a folder it deletes: this process's folder and every child's, which inherit it
+    (rc9 tester 2026-12-18: a chat's shell sat in ~/.reachable/transient/vibe/<app>/ai-rules, the uninstall deleted it,
+    and `claude` then exited 1). From such a folder, or one already gone, it moves to the home folder, or to `/` when
+    the home is itself in one of them or does not exist. Returns where it moved, None when it stayed. Creates nothing."""
+    roots = [root.resolve(strict=False) for root in folders_an_uninstall_deletes(
+        layout, home=home, reachable_home=reachable_home, env=env)]
+
+    def inside(path: Path) -> bool:
+        return any(path == root or root in path.parents for root in roots)
+
+    try:
+        here: Optional[Path] = Path.cwd().resolve()
+    except FileNotFoundError:
+        here = None  # the folder it was started in is gone
+    if here is not None and not inside(here):
+        return None
+    resolved_home = home.resolve(strict=False)
+    target = home if home.is_dir() and not inside(resolved_home) else Path("/")
+    os.chdir(target)
+    return target
+
+
 # ======================================================== U9: run with no runtime
 
 LAYOUT_FILE = "uninstall-layout.json"
 NO_RUNTIME_NOTE = "Remove Reachable for one agent when its program is missing or not working (U9, §16d D27)."
 KEPT_NOT_PROVEN = ("{path}: names Reachable in text that no install record or Reachable marker proves is ours; kept "
                    "unchanged. If an entry in it is Reachable's, remove it by hand.")
+#: B7 C2 M1: on a run that keeps the machine pieces, what an agent whose plugin is gone left behind.
+LEFT_BY_PLUGIN_REMOVAL = "left by {agent}'s plugin removal: {item}"
 LEFT_BY_HAND = "Reachable's entries in {path} may stay; remove lines mentioning reachable by hand if you want them gone."
 
 # §16d D26/D27, the owner's lines (2026-11-22). The preview is at most 3 lines; every path and
@@ -1899,6 +2226,29 @@ FROM_AGENT = "This removes Reachable from {agent}. " + YOUR_CODE
 FROM_APP = "This removes Reachable from {app}{db}. " + YOUR_CODE + " Your other apps keep Reachable."
 FROM_APP_DB = ", including its scan database; its scans won't be kept"
 REMOVED = "Reachable is removed."
+#: B7 C4 (Al 2026-12-19): the last copy, owner `plugin_setup`: everything went.
+REMOVED_ALL = ("Reachable is removed from this computer: its scans, settings, fix memory and sign-in are deleted. "
+               + YOUR_CODE)
+#: B7 C4: the one-liner that removes everything, as plain text (U7: never a link, never offered to run).
+ONE_LINER = "curl -fsSL https://sthenosec.com/download/install.sh | bash -s -- --uninstall"
+#: B7 C4: the last copy, owner `terminal`: the runtime and ~/.reachable stay.
+REMOVED_TERMINAL_KEPT = ("Reachable is removed from {agent}. Reachable itself stays on this computer because it was "
+                         "installed from a terminal; its scans, settings and sign-in are kept.")
+REMOVE_COMPLETELY = "To remove it completely, run this in a terminal: " + ONE_LINER
+FROM_AGENT_TERMINAL_KEPT = ("This removes Reachable from {agent}. Reachable stays on this computer (installed from a "
+                            "terminal). " + YOUR_CODE)
+#: B7 C4 (reviewer 2026-12-19): not the last copy, for an agent's uninstall; one app's row keeps "other apps".
+KEEPS_RUNNING_AGENTS = "Reachable keeps running for your other coding agents."
+#: B7 C4 "With no runtime, in an open session" (T15): SessionStart and the prompt hook say it once per session.
+NO_RUNTIME_LINE = ("Reachable isn't installed on this computer any more, but its plugin is still in {agent}. Type "
+                   "`reachable: setup` to install it again, or `reachable: uninstall` to remove the plugin.")
+#: B7 C10 T15 option 1: in the package root, written by setup after `plugin_bootstrap` returns 0 and by the hook
+#: launcher whenever it finds a working runtime. With it and no runtime, the runtime was removed (not "not set up yet").
+SET_UP_MARK = ".reachable-set-up"
+#: B7 C10 T15: in `${TMPDIR:-/tmp}/reachable-<uid>/`, the mark the hook launcher could not write (`reachable: status`
+#: lists it under details).
+MARK_WRITE_FAILED = "set-up-mark-not-written"
+PAGE_STAYS_AGENTS = KEEPS_RUNNING_AGENTS + " Close the Reachable tab in your browser if you don't need it."
 REMOVED_FROM = "Reachable is removed from {where}."
 AUDIT_KEPT = "Your audit trail is kept in ~/.reachable-cache/audit-logs; delete it if you don't need it."
 #: Amendment v5.4 P10 item 1: every hook of the open session fails until the agent restarts.
@@ -1913,8 +2263,32 @@ FOLDERS_STAY = "{count} {folder} stay{s}: {folders}. To remove {them} too, say `
 PURGE_REMOVES = "Purge also removes {folders}."
 PURGE_NOT_LAST = ("purge removes the logs and the audit trail, which another agent's Reachable still uses; "
                   "purge it when you remove Reachable from the last agent.")
+#: B7 C2: purge with a terminal-owned last copy, whose machine pieces stay.
+PURGE_TERMINAL_KEPT = ("purge removes the logs and the audit trail, which stay while Reachable stays on this computer. "
+                       "Remove everything with: `" + ONE_LINER + "`")
 LEFT_LINE = '{count} old settings entr{ies} {were} left; say "details" to see {them}.'
 DIDNT_FINISH = 'Reachable couldn\'t finish removing itself; say "details" to see what\'s left.'
+#: A failed last-plugin uninstall after the agent's plugin is gone: it can't be typed in that agent again (review of
+#: 9ec1609ab, D3).
+FINISH_IN_A_TERMINAL = ("{agent}'s Reachable plugin is already removed, so `reachable: uninstall` can't be typed there "
+                        "again. To finish, run `reachctl vibe uninstall --full` in a terminal.")
+#: The same, while another agent still uses Reachable: `--full` would remove that agent's Reachable too.
+FINISH_THIS_AGENT_IN_A_TERMINAL = (
+    "{agent}'s Reachable plugin is already removed, so `reachable: uninstall` can't be typed there again. Another agent "
+    "still uses Reachable, so don't run `--full`. To finish removing {agent}'s parts only, run `reachctl vibe uninstall "
+    "--from-chat --agent {agent_id} --everywhere --yes` in a terminal.")
+#: The agents whose plugin is registered with their own CLI (`agent_steps`' "unregister the agent plugin"); every other
+#: agent's plugin is its package folder ("delete plugin packages").
+HOST_CLI_AGENTS = ("claude_code", "codex")
+
+
+def plugin_step_of(agent: str) -> str:
+    """The step of `agent_steps` after which `agent` no longer loads Reachable's plugin."""
+    return "unregister the agent plugin" if agent in HOST_CLI_AGENTS else "delete plugin packages"
+
+
+#: How a step's listing marks an item it keeps (`<path> -- kept: <why>`), beside the items it removes.
+KEPT_MARK = " -- kept"
 _COUNT_WORDS = ("Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten")
 
 
@@ -1936,13 +2310,16 @@ def folders_line(*, logs: bool, audit: bool, purge: bool) -> str:
 
 def preview_lines(*, scope: str, agent: str, app: str = "", set_up: bool, machine: bool,
                   other_files: bool, db_goes: bool = False, purge: bool = False,
-                  logs: bool = False, audit: bool = False) -> List[str]:
+                  logs: bool = False, audit: bool = False, terminal_kept: bool = False) -> List[str]:
     """The user's preview (§16d D27 (4)). `scope`: "app" or "agent"; `machine`: the last plugin goes.
+    `terminal_kept`: the last copy of a terminal-owned runtime, whose machine pieces stay (B7 C2, C4).
 
     `logs` and `audit`: the folders that exist and would stay (P10); the preview stays within its
     three lines, so their sentence joins the first line."""
     if purge and not (machine and scope == "agent"):
-        raise FullUninstallError("purge", PURGE_NOT_LAST)
+        raise FullUninstallError("purge", PURGE_TERMINAL_KEPT if terminal_kept else PURGE_NOT_LAST)
+    if terminal_kept and scope == "agent" and set_up:
+        return [FROM_AGENT_TERMINAL_KEPT.format(agent=agent), REMOVE_COMPLETELY, ASK_DETAILS]
     if scope == "app":
         return [FROM_APP.format(app=app, db=FROM_APP_DB if db_goes else ""),
                 ASK_DETAILS_EVERYWHERE.format(agent=agent)]
@@ -1956,20 +2333,23 @@ def preview_lines(*, scope: str, agent: str, app: str = "", set_up: bool, machin
     else:
         first = FROM_AGENT.format(agent=agent)
     if set_up and not machine:
-        return [first, KEEPS_RUNNING, ASK_DETAILS]
+        return [first, KEEPS_RUNNING_AGENTS, ASK_DETAILS]
     if other_files:
         return [first, OTHER_FILES_STAY, ASK_DETAILS]
     return [first, ASK if not set_up else ASK_DETAILS]
 
 
 def done_lines(*, scope: str, agent: str, app: str = "", machine: bool, left: int, audit_kept: bool,
-               purge: bool = False) -> List[str]:
-    """What the user reads after yes (§16d D26 (7), D27 (4)). With `purge` nothing is kept, so no
-    kept-audit line; the plugin is gone from `agent`, so the last line says to restart it (P10)."""
+               purge: bool = False, terminal_kept: bool = False) -> List[str]:
+    """What the user reads after yes (§16d D26 (7), D27 (4), B7 C4). With `purge` nothing is kept, so no
+    kept-audit line; the plugin is gone from `agent`, so the last line says to restart it (P10).
+    `terminal_kept`: the last copy of a terminal-owned runtime (B7 C2): the one-liner is named."""
     if scope == "app":
         lines = [REMOVED_FROM.format(where=app)]
     elif machine:
-        lines = [REMOVED] + ([AUDIT_KEPT] if audit_kept and not purge else [])
+        lines = [REMOVED_ALL] + ([AUDIT_KEPT] if audit_kept and not purge else [])
+    elif terminal_kept:
+        lines = [REMOVED_TERMINAL_KEPT.format(agent=agent), REMOVE_COMPLETELY]
     else:
         lines = [REMOVED_FROM.format(where=agent)]
     if left:
@@ -1980,8 +2360,8 @@ def done_lines(*, scope: str, agent: str, app: str = "", machine: bool, left: in
         lines.append(RESTART.format(agent=agent))
         if machine:
             lines.append(PAGE_CLOSE)
-        else:
-            lines.append(PAGE_STAYS)
+        elif not terminal_kept:
+            lines.append(PAGE_STAYS_AGENTS)
     elif scope == "app":
         lines.append(PAGE_STAYS)
     return lines
@@ -2092,7 +2472,7 @@ def process_table(*, timeout: float) -> Dict[int, ProcessRow]:
         return table
     listing = subprocess.run(
         ["ps", "-axww", "-o", "pid=,ppid=,uid=,command="],
-        capture_output=True, text=True, timeout=timeout, check=True,
+        capture_output=True, text=True, timeout=timeout, check=True, cwd="/",
     ).stdout
     for line in listing.splitlines():
         parts = line.split(None, 3)
@@ -2162,7 +2542,7 @@ def process_state(pid: int, *, timeout: float) -> ProcessState:
     if sys.platform.startswith("linux") and Path("/proc").is_dir():
         return _proc_state(Path(f"/proc/{pid}/stat"))
     letter = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-                            timeout=timeout, check=False).stdout.strip()[:1]
+                            timeout=timeout, check=False, cwd="/").stdout.strip()[:1]
     return ProcessState.GONE if letter in ("", "Z") else ProcessState.RUNNING
 
 
@@ -2379,14 +2759,25 @@ def _names_reachable(value: Any) -> bool:
     return any(word in text for word in REACHABLE_WIRING_WORDS)
 
 
+#: What names Reachable's own program in an entry: the name `"reachable"` alone does not (N2, N84).
+REACHABLE_PROGRAM_WORDS = tuple(word for word in REACHABLE_WIRING_WORDS if word != '"reachable"')
+
+
+def _runs_reachable(value: Any) -> bool:
+    text = json.dumps(value)
+    return any(word in text for word in REACHABLE_PROGRAM_WORDS)
+
+
 def _without_old_json_entries(doc: Any) -> Any:
     """`doc` minus what an install from before the markers wrote: a server named `reachable` in an
-    MCP table, and any hook entry whose command runs Reachable (§16d D26 (6))."""
+    MCP table whose command runs Reachable, and any hook entry whose command runs Reachable (§16d D26 (6)).
+    A server merely named `reachable` (an app's committed `.mcp.json`) is the project's and stays (N2, B7 T17)."""
     if isinstance(doc, dict):
         out = {}
         for key, value in doc.items():
             if key in _OLD_ENTRY_TABLES and isinstance(value, dict):
-                value = {k: v for k, v in value.items() if not k.lower().startswith("reachable")}
+                value = {k: v for k, v in value.items()
+                         if not (k.lower().startswith("reachable") and _runs_reachable(v))}
             out[key] = _without_old_json_entries(value)
         return out
     if isinstance(doc, list):
@@ -2422,7 +2813,8 @@ def remove_old_entries(paths: Tuple[Path, ...], *, act: bool, lock: Lock, write_
             continue
         with lock(path):
             text = read_text_exact(path)
-            if not any(word in text for word in REACHABLE_WIRING_WORDS) and "mcp_servers.reachable" not in text:
+            # Only what runs Reachable is its: a file that merely names a server `reachable` is not (N2, B7 T17).
+            if not any(word in text for word in REACHABLE_PROGRAM_WORDS) and "mcp_servers.reachable" not in text:
                 continue
             new = None
             if path.suffix == ".json":
@@ -2438,7 +2830,7 @@ def remove_old_entries(paths: Tuple[Path, ...], *, act: bool, lock: Lock, write_
                 cleaned_text = _without_old_toml_tables(text)
                 if cleaned_text != text:
                     new = cleaned_text
-            if new is None or any(word in new for word in REACHABLE_WIRING_WORDS):
+            if new is None or any(word in new for word in REACHABLE_PROGRAM_WORDS):
                 left.append(path)
                 continue
             if act:
@@ -2541,7 +2933,7 @@ class NoRuntimeUninstall:
         found: List[str] = []
         state_db = self.reachable_home / "state.db"
         if state_db.is_file():
-            conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True,
+            conn = sqlite3.connect(read_only_uri(state_db), uri=True,
                                    timeout=float(self.layout["sqlite_connect_seconds"]))
             try:
                 # A state.db with no `apps` table (no daemon created its tables) has no app: no rows, no crash.
@@ -2608,15 +3000,19 @@ class NoRuntimeUninstall:
         own = set(self._agent(agent)["managed_block_files"])
         return [entry for entry in self.layout["managed_block_files"] if entry["path"] in own]
 
-    def _agent_old_entry_files(self, agent: str) -> Tuple[Path, ...]:
+    def _agent_old_entry_files(self, agent: str, *, files: Optional[Tuple[Path, ...]] = None) -> Tuple[Path, ...]:
         spec = self._agent(agent)
-        return tuple(p for p in self._old_entry_files()
+        if files is None:
+            files = self._old_entry_files()
+        return tuple(p for p in files
                      if p in [self.home / rel for rel in spec["mcp_config_files"]]
                      or any(p.as_posix().endswith("/" + rel) for rel in spec["workspace_files"]))
 
-    def agent_steps(self, agent: str, *, with_host_cli: bool = True) -> List[Tuple[str, Step]]:
+    def agent_steps(self, agent: str, *, with_host_cli: bool = True, keep_marketplaces: bool = True
+                    ) -> List[Tuple[str, Step]]:
         """What Reachable installed for `agent` only (§16d D27 (1)). `with_host_cli=False` lists
-        from files alone (another agent's pieces: never asks that agent's CLI)."""
+        from files alone (another agent's pieces: never asks that agent's CLI). `keep_marketplaces` (B7 C10): our
+        marketplace registration is a machine piece, kept and named unless this run removes the machine."""
         spec, home = self._agent(agent), self.home
         parents = tuple(home / rel for rel in spec["plugin_parent_dirs"])
         link_roots = tuple(home / rel for rel in spec["skill_link_roots"])
@@ -2625,9 +3021,10 @@ class NoRuntimeUninstall:
 
         # The agents whose plugin is registered with their own CLI; the others have only files.
         host_cli = {
-            "claude_code": lambda act: remove_claude_code_plugins(home=home, act=act, timeout=self.timeout),
+            "claude_code": lambda act: remove_claude_code_plugins(home=home, act=act, timeout=self.timeout,
+                                                                  keep_marketplaces=keep_marketplaces),
             "codex": lambda act: remove_codex_plugins(home=home, act=act, timeout=self.timeout,
-                                                      edit_text=self._edit_text),
+                                                      edit_text=self._edit_text, keep_catalog=keep_marketplaces),
         }
 
         def unregister(act: bool) -> List[str]:
@@ -2638,6 +3035,12 @@ class NoRuntimeUninstall:
         def packages(act: bool) -> List[str]:
             by_cli = () if act or not claude_here else tuple(
                 loc for _n, loc in our_claude_marketplaces(home=home, timeout=self.timeout))
+            # B7 C10: the marketplace's own files go with the registration (the host CLI, or the machine step), never
+            # here: deleting them would leave the registration pointing at nothing. Codex's catalog package goes here
+            # when this agent's step removes its catalog entry.
+            clones = marketplace_clone_dirs(agent, home)
+            if agent == "claude_code" or keep_marketplaces or not with_host_cli:
+                by_cli = (*by_cli, *clones)
             return remove_package_dirs(home=home, parents=parents, link_roots=link_roots, act=act,
                                        removed_by_host_cli=by_cli)
 
@@ -2729,6 +3132,7 @@ class NoRuntimeUninstall:
         """What every agent shares (§16d D27 (1)): goes with the last plugin only."""
         layout, home = self.layout, self.home
         data_dirs = (self.reachable_home, *self._rel("data_dirs"), *self.app_dirs)
+        proof = FolderProof(sqlite_timeout=float(layout["sqlite_connect_seconds"]))  # read when the run plans
 
         def marked(act: bool) -> List[str]:
             removed, warnings, _done = remove_marked_entries(
@@ -2762,7 +3166,7 @@ class NoRuntimeUninstall:
             ("stop REACHABLE processes started meanwhile", self._stop_processes),
             ("remove the app folders Reachable kept", app_folders),
             (DATA_STEP, lambda act: remove_reachable_dirs(
-                data_dirs, act=act, purge=purge,
+                data_dirs, act=act, purge=purge, proof=proof,
                 kept={home / rel: tuple(names) for rel, names in layout["kept_on_uninstall"].items()})),
         ]
 
@@ -2772,12 +3176,42 @@ class NoRuntimeUninstall:
 
         `purge` (amendment v5.4 P10) is only meaningful with the last plugin: it is refused otherwise,
         never ignored."""
+        stop, agent_part, machine_part = self.uninstall_phases(agent, machine=machine, purge=purge)
+        return [*stop, *agent_part, *machine_part]
+
+    def uninstall_phases(self, agent: str, *, machine: bool, purge: bool = False
+                         ) -> Tuple[List[Tuple[str, Step]], List[Tuple[str, Step]], List[Tuple[str, Step]]]:
+        """`uninstall_steps` in its three parts: (the stop step, this agent's pieces, the machine's pieces). The chat's
+        uninstall removes the apps between the agent's pieces and the machine's: nothing in the Reachable home is
+        deleted before the agent is unregistered (D27; Al 2026-12-18: "delete is only if this is the last instance of
+        reachable"). Empty stop and machine parts unless this is the last plugin."""
         if purge and not machine:
             raise FullUninstallError("purge", PURGE_NOT_LAST)
         if not machine:
-            return self.agent_steps(agent)
+            return [], self.agent_steps(agent), []
         stop, *rest = self.machine_steps(purge=purge)
-        return [stop, *self.agent_steps(agent), *rest]
+        rest.insert(0, ("remove Reachable's marketplace registrations", lambda act: self._other_marketplaces(agent, act)))
+        # B7 M1: the run that removes the machine pieces removes what an agent with no plugin left (its host's own
+        # removal, path 3): those leftovers did not keep Reachable, and nothing else would remove them. From files
+        # alone, never through that agent's CLI.
+        leftovers = [step for other in self.layout["agents"] if other != agent
+                     for step in self.agent_steps(other, with_host_cli=False)]
+        return [stop], [*self.agent_steps(agent, keep_marketplaces=False), *leftovers], rest
+
+    def _other_marketplaces(self, agent: str, act: bool) -> List[str]:
+        """B7 C10: the plugin-owned last copy removes our marketplace registrations, a machine piece, for the agents other
+        than `agent` (whose own step 3 removed its). Claude Code's through its CLI (none on PATH with our marketplace
+        there: the U4 stop); Codex's personal-catalog entry and the package it points at, from files."""
+        home, removed = self.home, []
+        if agent != "claude_code":
+            removed.extend(remove_claude_code_marketplaces(home=home, act=act, timeout=self.timeout))
+        if agent != "codex" and (home / ".agents" / "plugins" / "marketplace.json").is_file():
+            removed.extend(item for item in remove_codex_plugins(home=home, act=act, timeout=self.timeout,
+                                                                 edit_text=self._edit_text)
+                           if item.startswith("codex marketplace entry"))
+            removed.extend(remove_package_dirs(home=home, parents=(home / ".agents" / "plugins" / "plugins",),
+                                               link_roots=(), act=act, removed_by_host_cli=()))
+        return removed
 
     def other_agents(self, agent: str) -> Tuple[List[str], Dict[str, List[str]]]:
         """(agents still using Reachable, {agent: its Reachable files}) for every OTHER agent,
@@ -2790,9 +3224,11 @@ class NoRuntimeUninstall:
             listed = {name: step(False) for name, step in self.agent_steps(other, with_host_cli=False)}
             found = [item for items in listed.values() for item in items]
             found.extend(LEFT_BY_HAND.format(path=p) for p in self._left_files(other))
-            # In use: its plugin is installed, or entries setup recorded for it are still in place.
+            # B7 M1: in use only while its plugin is installed. Entries setup recorded for it, or its wiring, left by the
+            # host's own plugin removal (path 3) do not keep Reachable; they are named, or go with the machine pieces.
             if any(item.startswith("package dir ") for item in listed["delete plugin packages"]) \
-                    or listed["remove marked entries"]:
+                    or host_registers_our_plugin(other, self.home,
+                                                 tuple(Path(w) for w in self.wired_workspaces())):
                 plugins.append(other)
             if found:
                 files[other] = found
@@ -2804,9 +3240,20 @@ class NoRuntimeUninstall:
         return left
 
     def left_for(self, agent: str, *, machine: bool) -> List[str]:
-        """What this run cannot clean (§16d D26 (7)): this agent's files, and shared ones with the machine."""
+        """Name retained agent and target-app files, with machine-wide shared files on machine removal (§16d D26 (7))."""
         if self.keep_old_entries_in is not None:
-            files = self._agent_old_entry_files(agent) if not machine else self._old_entry_files()
+            files = self._old_entry_files()
+            if not machine:
+                roots = self.keep_old_entries_in
+                agent_files = set(self._agent_old_entry_files(agent, files=files))
+                # Shared workspace configs, such as .mcp.json, also stay and are named for the apps leaving.
+                files = tuple(
+                    path for path in files
+                    if path in agent_files or (
+                        any(root in path.parents and root in path.resolve().parents for root in roots)
+                        and self._owner(path) is None
+                    )
+                )
             return self._kept_by_words(files)
         left = [LEFT_BY_HAND.format(path=p) for p in self._left_files(agent)]
         if machine:
@@ -2880,58 +3327,161 @@ def _agent_uninstall(run: "NoRuntimeUninstall", agent: str, *, preview: bool, ho
     set_up = (run.reachable_home / "venv").exists()
     try:
         plugins, other_files = run.other_agents(agent)
-        machine = not plugins
+        # The same "last copy" as the chat's uninstall (D27 (2)): no other agent's plugin and no app another agent
+        # is connected to.
+        # B7 M1: another agent uses Reachable only while its plugin is installed; wiring left by its host's own
+        # removal does not keep Reachable.
+        last_copy = not plugins
+        # B7 C2: the last copy removes the machine pieces only when plugin setup installed the runtime (C1 (4)).
+        # The ledger in state.db says who installed it, venv or not (a terminal owner whose venv is gone keeps
+        # ~/.reachable). No state.db reads as `terminal` (C1 (4)): a half-written first install keeps its runtime.
+        # Only a machine never set up (no venv and no state.db) has nothing to keep.
+        never_set_up = not set_up and not (run.reachable_home / "state.db").exists()
+        machine = False
+        if last_copy:
+            if never_set_up:
+                machine = True
+            else:
+                machine = runtime_owner(
+                    run.reachable_home, sqlite_timeout=float(run.layout["sqlite_connect_seconds"])
+                ) == OWNER_PLUGIN_SETUP
+        terminal_kept = last_copy and not machine
         if purge and not machine:
-            print(PURGE_NOT_LAST)  # a refusal, not a failure: nothing was touched
+            print(PURGE_TERMINAL_KEPT if terminal_kept else PURGE_NOT_LAST)  # a refusal: nothing was touched
             return EXIT_USAGE
         steps = run.uninstall_steps(agent, machine=machine, purge=purge)
         planned = [(step_name, step(False)) for step_name, step in steps]
-        left = run.left_for(agent, machine=machine)
+        left = run.left_for(agent, machine=machine or terminal_kept)  # B7 Hole 1: named on the terminal-kept path
     except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(DIDNT_FINISH.replace("finish removing itself", "check what to remove") + " Nothing was removed.")
         print(f"\n{DETAILS_HEADER}\n  - {type(exc).__name__}: {exc}")
         return EXIT_NOT_DONE
 
-    def details(verb: str) -> None:
+    def details(lines: List[str]) -> None:
         print(f"\n{DETAILS_HEADER}")
-        for note in run.record_notes():
-            print(f"  - {note}")
-        for _step, items in planned:
-            for item in items:
-                print(f"  - {verb} {item}")
-        for other, items in sorted(other_files.items()):
-            for item in items:
-                print(f"  - not touched ({run.layout['agents'][other]['display_name']}): {item}")
-        for item in left:
-            print(f"  - {item}")
-        for warning in run.warnings:
-            print(f"  - {warning}")
+        others = [] if machine else [f"not touched ({run.layout['agents'][other]['display_name']}): {item}"
+                                     for other, items in sorted(other_files.items()) for item in items]
+        for line in dict.fromkeys([*(f"note: {note}" for note in run.record_notes()), *lines, *others,
+                                   *(f"not removed: {item}" for item in left),
+                                   *(w if w.startswith("kept ") else f"not removed: {w}" for w in run.warnings)]):
+            print(f"  - {line}")
+
+    def verb(item: str, done: str) -> str:
+        return f"kept {item}" if KEPT_MARK in item else f"{done} {item}"
 
     if preview:
         logs, audit = logs_and_audit_present(run)
         for line in preview_lines(scope="agent", agent=name, set_up=set_up, machine=machine,
-                                  other_files=bool(other_files), purge=purge, logs=logs, audit=audit):
+                                  other_files=bool(other_files) and not machine, purge=purge, logs=logs, audit=audit,
+                                  terminal_kept=terminal_kept):
             print(line)
-        details("will remove")
+        details([verb(item, "will remove") for _step, items in planned for item in items])
         return EXIT_DONE
     run.warnings = []
+    leave_folders_an_uninstall_deletes(run.layout, home=home, reachable_home=run.reachable_home, env=run.env)
+    #: What happened, as it happened (review of 9ec1609ab): the Details name what each step removed, never the plan.
+    done: List[str] = []
     # N37: with the last plugin the daemon is stopped first and its lock is held until the data is deleted.
     with contextlib.ExitStack() as held:
-        for step_name, step in steps:
+        for index, (step_name, step) in enumerate(steps):
             try:
-                step(True)
+                done.extend(verb(item, "removed") for item in step(True))
                 if machine and step_name == STOP_STEP:
                     step_name = HOLD_LOCK_STEP
                     held.enter_context(holding_daemon_lock(run.daemon_lockfile()))
             except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                print(DIDNT_FINISH)
-                print(f"\n{DETAILS_HEADER}\n  - stopped at '{step_name}': {type(exc).__name__}: {exc}")
+                remaining: List[str] = []
+                for later_index, (later_name, later) in enumerate(steps[index:], start=index):
+                    try:  # what is left, read again now
+                        now = [item for item in later(False) if KEPT_MARK not in item]
+                    except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as again:
+                        remaining.append(f"not removed: what is left of '{later_name}' could not be read: "
+                                         f"{type(again).__name__}: {again}")
+                        continue
+                    if later_index == index:  # the failed step may have done part of its work before it stopped
+                        done.extend(f"removed {item}" for item in planned[index][1]
+                                    if item not in now and KEPT_MARK not in item)
+                    remaining.extend(f"not removed: {item}" for item in now)
+                print(DIDNT_FINISH + ("" if done else " Nothing was removed."))
+                details([f"stopped at '{step_name}': {type(exc).__name__}: {exc}", *done, *remaining])
                 return EXIT_NOT_DONE
     audit = home / ".reachable-cache" / "audit-logs"
     for line in done_lines(scope="agent", agent=name, machine=machine, left=len(left) + len(run.warnings),
-                           audit_kept=audit.is_dir(), purge=purge):
+                           audit_kept=audit.is_dir(), purge=purge, terminal_kept=terminal_kept):
         print(line)
-    details("removed")
+    details(done)
+    return EXIT_DONE
+
+
+#: B7 C3 path 4 fallback, the one-liner's words.
+FULL_NOTHING = "Nothing to uninstall."
+FULL_RUNNING = "Reachable is still running ({items}). Nothing was removed."
+FULL_REMOVED = "Reachable is removed from this computer. Your code isn't touched."
+FULL_PARTLY = "Reachable was removed except what is listed below:"
+FULL_RESTART = "Restart your coding agents to finish."
+FULL_PREVIEW = "This removes Reachable from this computer: every coding agent's plugin, hooks and MCP entries, and " \
+               "Reachable's own folders. Your code isn't touched."
+
+
+def full_steps(run: "NoRuntimeUninstall") -> List[Tuple[str, Step]]:
+    """Every agent's pieces, then the machine's (B7 C3 path 4, U3 order across agents): each agent step runs for every
+    agent before the next step, so every host unregister comes before any package dir is deleted. The stop step is
+    not run: a live Reachable process refuses the run (`_full_uninstall`)."""
+    # B7 C10: the one-liner removes our marketplace registrations too.
+    per_agent = [run.agent_steps(agent, keep_marketplaces=False) for agent in run.layout["agents"]]
+    ordered = [(f"{name} ({agent})", step) for column in zip(*per_agent)
+               for agent, (name, step) in zip(run.layout["agents"], column)]
+    _stop, *machine = run.machine_steps()
+    return [*ordered, *machine]
+
+
+def _full_uninstall(run: "NoRuntimeUninstall", *, preview: bool, home: Path) -> int:
+    """`--full`: the one-liner's uninstall with no runtime. What the records and markers name, and nothing else; the
+    delete guard decides every folder; whatever is left is listed and the exit is 1."""
+    try:
+        running = run._stop_processes(False)
+        if running:
+            print(FULL_RUNNING.format(items="; ".join(running)))
+            return EXIT_NOT_DONE
+        steps = full_steps(run)
+        planned = [(name, step(False)) for name, step in steps]
+    except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"Reachable couldn't check what to remove. Nothing was removed.\n  - {type(exc).__name__}: {exc}")
+        return EXIT_NOT_DONE
+    if not run.reachable_home.exists() and not any(KEPT_MARK not in item for _name, items in planned for item in items):
+        print(FULL_NOTHING)
+        return EXIT_DONE
+    if preview:
+        print(FULL_PREVIEW)
+        print(f"\n{DETAILS_HEADER}")
+        for _name, items in planned:
+            for item in items:
+                print(f"  - {'kept' if KEPT_MARK in item else 'will remove'} {item}")
+        return EXIT_DONE
+    run.warnings = []
+    leave_folders_an_uninstall_deletes(run.layout, home=home, reachable_home=run.reachable_home, env=run.env)
+    done: List[str] = []
+    left: List[str] = []
+    for name, step in steps:
+        try:
+            done.extend(step(True))
+        except (FullUninstallError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            left.append(f"'{name}' stopped: {type(exc).__name__}: {exc}")
+    left.extend(item for agent in run.layout["agents"] for item in run.left_for(agent, machine=True))
+    left.extend(w for w in run.warnings)  # as the agent's uninstall counts them (`done_lines` left=)
+    left = list(dict.fromkeys(left))
+    if left:
+        print(FULL_PARTLY)
+        for item in left:
+            print(f"  - {item}")
+        return EXIT_NOT_DONE
+    print(FULL_REMOVED)
+    if (home / ".reachable-cache" / "audit-logs").is_dir():
+        print(AUDIT_KEPT)
+    print(FULL_RESTART)
+    print(f"\n{DETAILS_HEADER}")
+    for item in done:
+        print(f"  - {'kept' if KEPT_MARK in item else 'removed'} {item}")
     return EXIT_DONE
 
 
@@ -2945,7 +3495,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--workspace")
     # §16d D27: the in-agent command removes that agent's Reachable; the machine's shared parts
     # only with the last plugin. Every agent at once is the terminal's `reachctl vibe uninstall --full`.
-    parser.add_argument("--agent", required=True)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--agent")
+    # B7 C3 path 4: the one-liner's fallback when the runtime is gone (reach-dist `install.sh --uninstall`): every
+    # agent in the layout, in U3 order. Only the terminal runs it; no agent, skill or hook does.
+    scope.add_argument("--full", action="store_true")
     # Without a working program no app record can be read, so every run is the agent's scope.
     parser.add_argument("--everywhere", action="store_true")
     # Amendment v5.4 P10: the typed word `purge`; the logs and the audit trail go too.
@@ -2972,6 +3526,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     env = dict(os.environ)
     reachable_home = Path(env["REACHABLE_HOME"]).expanduser() if env.get("REACHABLE_HOME") else home / ".reachable"
     run = NoRuntimeUninstall(layout, home=home, reachable_home=reachable_home, env=env)
+    if args.full:
+        return _full_uninstall(run, preview=args.preview, home=home)
     return _agent_uninstall(run, args.agent, preview=args.preview, home=home, purge=args.purge)
 
 # --- Setup's leftovers (REACHABLE-PLUGIN-NEXT-DESIGN §S12, §S16 row 9) ------------------------------------------
@@ -3009,7 +3565,7 @@ def process_environment(pid: int, *, timeout: float) -> Optional[Dict[str, str]]
         pairs = (item.split(b"=", 1) for item in raw.split(b"\0") if b"=" in item)
         return {k.decode(errors="replace"): v.decode(errors="replace") for k, v in pairs}
     shown = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                           timeout=timeout, check=False).stdout.strip()
+                           timeout=timeout, check=False, cwd="/").stdout.strip()
     if not shown:
         return None
     found: Dict[str, str] = {}
@@ -3251,7 +3807,11 @@ def remove_stale_mcp_spans(run: "NoRuntimeUninstall", agent: str) -> Tuple[List[
 def stale_mcp_main(argv: List[str]) -> int:
     """install-plugin.sh, when the runtime is an older or different build than the package's stamp (N45)."""
     parser = argparse.ArgumentParser(prog="install-plugin.sh stale-mcp")
-    parser.add_argument("--agent", required=True)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--agent")
+    # B7 C3 path 4: the one-liner's fallback when the runtime is gone (reach-dist `install.sh --uninstall`): every
+    # agent in the layout, in U3 order. Only the terminal runs it; no agent, skill or hook does.
+    scope.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
     home = Path.home()
     env = dict(os.environ)

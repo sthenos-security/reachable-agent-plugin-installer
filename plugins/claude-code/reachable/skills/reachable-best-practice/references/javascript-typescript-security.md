@@ -9,11 +9,15 @@ Load when writing JavaScript, TypeScript, or Node.
 exec(`git clone ${repoUrl}`);
 
 // preferred — no shell, arguments passed separately
-execFile("git", ["clone", repoUrl], { timeout: 30_000 });
-// or spawn("git", ["clone", repoUrl], { shell: false })
+if (repoUrl.startsWith("-") || !REPO_URL.test(repoUrl)) throw new Error("refused argument");
+execFile("git", ["clone", repoUrl], { timeout: config.gitTimeoutMs });
 ```
 
-`spawn` with `shell: true` reintroduces the problem. Never build a command string from input.
+A fixed program found the way the original code found it (a PATH lookup or a
+path from configuration, never a hard-coded absolute path), every input-derived argument checked against a strict pattern,
+any argument starting with `-` refused (`--upload-pack=...` is argument injection), and a timeout
+from the project's configuration. `spawn` with `shell: true` reintroduces the problem. Never build a
+command string from input.
 
 ## SQL and NoSQL
 
@@ -29,8 +33,9 @@ ORMs bind by default; raw escape hatches (`sequelize.query`, `knex.raw`, `$query
 Prisma: `$queryRaw` with a tagged template binds, `$queryRawUnsafe` does not.
 
 MongoDB: a request body parsed as an object can supply operators where you expected a scalar, so
-`{ email: req.body.email }` can become `{ email: { $ne: null } }`. Coerce and validate types before
-they reach the query — `String(req.body.email)` or a zod schema.
+`{ email: req.body.email }` can become `{ email: { $ne: null } }`. Turn each value into an exact
+scalar string before it reaches the query and refuse anything else (null, an object, an array): a
+small helper such as `exactString(value)`, or a zod `z.string()` schema.
 
 ## Filesystem
 
@@ -38,16 +43,23 @@ they reach the query — `String(req.body.email)` or a zod schema.
 // risky
 fs.readFile(path.join(BASE, req.params.name));
 
-// preferred
-const base = path.resolve(BASE);
-const target = path.resolve(base, req.params.name);
+// preferred — resolve the real path, then contain
+const base = fs.realpathSync(BASE);
+let target;
+try {
+  target = fs.realpathSync(path.join(base, req.params.name));
+} catch {
+  return res.status(404).end();
+}
 if (target !== base && !target.startsWith(base + path.sep)) {
   return res.status(403).end();
 }
 ```
 
-`path.join` does not prevent traversal; `path.resolve` plus the prefix check does. The
-`base + path.sep` form matters — a bare `startsWith(base)` also matches `/data-other`.
+`path.join`, `path.resolve` and `path.normalize` work on the string only: a symlink inside `BASE`
+still escapes. `fs.realpathSync` resolves links (for a file you are about to create, resolve its
+parent directory), then the prefix check contains. The `base + path.sep` form matters — a bare
+`startsWith(base)` also matches `/data-other`.
 
 ## HTML and DOM
 
@@ -59,7 +71,7 @@ el.innerHTML = userComment;
 
 // preferred
 el.textContent = userComment;
-// if HTML is genuinely required, sanitize with DOMPurify first
+// server output: HTML-escape every input-derived value (an escapeHtml helper) before res.send
 ```
 
 React, Vue, Angular, and Svelte escape interpolated values by default. The risk is the escape
@@ -77,13 +89,17 @@ Recursive merges and `JSON.parse` output written into objects can set `__proto__
 `prototype` and affect every object in the process.
 
 ```js
-// preferred — reject dangerous keys in any recursive merge over untrusted input
-const BLOCKED = new Set(["__proto__", "constructor", "prototype"]);
-if (BLOCKED.has(key)) continue;
-// or use Object.create(null) / Map for input-keyed collections
+// preferred — never merge untrusted input; copy only the keys you expect, as scalars, into a fresh object
+const ALLOWED = ["displayName", "timezone"];
+const settings = {};
+for (const key of ALLOWED) {
+  if (typeof input[key] === "string") settings[key] = input[key];
+}
 ```
 
-Same class of problem: unbounded `key` from input used as an object index.
+A list of refused keys inside a merge misses paths; copy allowlisted keys instead. Same class of
+problem: unbounded `key` from input used as an object index — use a `Map` for input-keyed
+collections.
 
 ## Express and API handlers
 
@@ -99,7 +115,8 @@ Same class of problem: unbounded `key` from input used as an object index.
 ## Outbound requests
 
 Set an explicit timeout (`AbortSignal.timeout(10_000)` with `fetch`). Decide on redirects
-deliberately (`redirect: "manual"` when the destination is input-influenced). Never set
+deliberately (`redirect: "error"` when the destination is input-influenced). An input-influenced
+destination is built from a fixed allowlisted host (`core-security.md` §6). Never set
 `NODE_TLS_REJECT_UNAUTHORIZED = "0"`.
 
 ## Secrets and client bundles

@@ -10,14 +10,15 @@ must work before Reachable is installed, so it uses the standard library only.
     with no colon ("reachablehelp", "reachable help") is refused with UNKNOWN_COMMAND (tracker C-8).
     A semicolon in place of the colon ("reachable;setup") is the same near miss: the suggestion names
     the command, and the message is not handed to the agent.
-    command := help | setup | status | findings | settings | uninstall | fix | scan | off | version | continue
+    command := help | setup | status | findings | settings | uninstall | fix | scan | off | version | grab | release
 
 The whole message, trimmed, on one line. Anything else is not a command: exit NOT_A_COMMAND,
 print nothing, and the host hands the message to the agent unchanged. A command is run as an
 argument list (never through a shell); its output is shown to the user and the turn ends.
 
-`uninstall` removes at once and says what it removed (N105, Al 2026-12-13: "uninstall is final"); `continue` is
-removed and answers "There's nothing to continue." in every state. `setup` asks nothing (REACHABLE-PLUGIN-NEXT-DESIGN N1): it
+`uninstall` removes at once and says what it removed (N105, Al 2026-12-13: "uninstall is final"). A word not in
+`COMMANDS` is refused with UNKNOWN_COMMAND (Al 2026-12-18: "only supported command should pass through all other get
+rejected"; `continue` among them). `setup` asks nothing (REACHABLE-PLUGIN-NEXT-DESIGN N1): it
 installs, then opens the Settings page, where the user clicks Save and start (§S7).
 """
 
@@ -130,18 +131,16 @@ _NEAR_PREFIX = re.compile(r"^/?([a-z]+)[ \t]*:[ \t]*([a-z]+)((?:[ \t].*)?)$", re
 _CLOSE = 0.75
 
 COMMANDS = ("help", "setup", "status", "findings", "settings", "uninstall", "fix", "scan", "off", "version",
-            "continue", "grab", "release")
-#: Amendment v5 A17: `remediate` is a hidden alias of `fix`; it is not listed. Al 2026-12-01: `switch` is the earlier
-#: name of `grab` (N43), kept so older lines still work; not listed.
-HIDDEN_ALIASES = {"remediate": "fix", "switch": "grab"}
+            "grab", "release")
+#: Amendment v5 A17: `remediate` is a hidden alias of `fix` (the Control panel's "Remediate now"); it is not listed.
+#: 2026-12-18 (Al's reviewer, Al informed): `switch`, grab's earlier name (N43), is removed; it is an unknown command.
+HIDDEN_ALIASES = {"remediate": "fix"}
 #: REACHABLE-PLUGIN-NEXT-DESIGN §A4.5 part 2 (B6): the presence check's chat code, shown only on the Settings page.
 CONFIRM = "confirm"
 CONFIRM_USAGE = "reachable: confirm <the 4 digits shown on the Settings page>"
 #: Said when the runtime that sends the code to the daemon is not installed.
 CONFIRM_NO_RUNTIME = "Reachable is not installed on this computer, so nothing was confirmed."
 
-#: N105 (Al 2026-12-13): `continue` is removed; typed, it answers this in every state.
-NOTHING_TO_CONTINUE = "There's nothing to continue."
 #: N46: `release` in a chat that does not own the app (owner_gate.NOT_HERE, kept
 #: equal; this script runs without the runtime).
 NOT_HERE = "Reachable doesn't run in this chat."
@@ -162,7 +161,6 @@ USAGE = {
     "scan": "reachable: scan",
     "off": "reachable: off",
     "version": "reachable: version",
-    "continue": "reachable: continue",
     "grab": "reachable: grab",
     "release": "reachable: release",
 }
@@ -362,7 +360,6 @@ _COMMAND_BUILDERS = {
     "version": _no_args("version"),
     "setup": _setup,
     "uninstall": _uninstall,
-    "continue": lambda args: _answer("continue", args),
     "grab": lambda args: _answer("grab", args),
     "release": lambda args: _answer("release", args),
 }
@@ -371,7 +368,7 @@ _COMMAND_BUILDERS = {
 def _answer(name: str, args: list[str]) -> Command:
     if args:
         raise _usage_error(name)
-    return Command(name, "", ())  # no script: answered by `run` (`continue`) or by the owner gate
+    return Command(name, "", ())  # no script: answered by the owner gate
 
 
 #: Claude Code records a slash command the user typed (`/reachable:off`) as a user entry whose whole text is these
@@ -706,9 +703,6 @@ def run(payload: dict, scripts_dir: Path, *, host: str, timeout: float) -> tuple
         return NOT_A_COMMAND, ""
     if command.name == CONFIRM:
         return 0, confirm(command.args[0], host=host, transcript=payload.get("transcript_path"), timeout=timeout)
-    if command.name == "continue":
-        # N105 (Al 2026-12-13): `continue` is removed; it answers this in every state and asks nothing of the daemon.
-        return 0, NOTHING_TO_CONTINUE
     typed = command.name
     if command.name == "setup" and (newer := runtime_is_newer(scripts_dir)) is not None:
         print(f"prompt_command: setup: the runtime {newer} is newer than this plugin; not downgraded", file=sys.stderr)

@@ -44,6 +44,11 @@ state.
 5. Run the repository's own checks (test / typecheck / lint as configured).
 6. Report what you changed **factually** — no security-outcome claims.
 
+## Keep what the code does
+
+Fixing a finding follows the `behavior_preserving` clause of Reachable's security skill (`SKILL.full.md`) and of
+the remediation prompt. It is not restated here: one text.
+
 ## What not to do
 
 - **Do not broaden** the change. Other issues you notice: one sentence, do not fix.

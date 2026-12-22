@@ -4,8 +4,9 @@ Load when writing browser-facing code: HTML, templates, cookies, sessions, CORS,
 
 ## Output encoding
 
-Escaping is context-dependent. Use a template engine that escapes per context. Manual
-escaping is where this goes wrong.
+Escaping is context-dependent. Use a template engine that escapes per context. Where code
+writes HTML by hand (`res.send`, a string template), HTML-escape every input-derived value with
+one escape helper, never an ad-hoc replace.
 
 Never place input-derived data inside a `<script>` block by string assembly. Pass JSON
 in a data attribute or a typed `application/json` script tag and parse client-side.

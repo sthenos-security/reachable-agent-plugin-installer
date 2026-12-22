@@ -100,15 +100,20 @@ There is no Rust reference in V1 that implies remediate support.
 
 - **Never show a secret in the conversation**: name it by file, line and type, or its first 4
   characters then `***`; send a secret-handling tool's output to `/dev/null`; use `--flag=value`.
-- **Outbound URLs.** Check scheme and host against what the feature needs, set a timeout, decide
-  on redirects. Do not invent an allowlist where the product fetches arbitrary URLs.
+- **Outbound URLs.** A destination from input is fixed only by a fixed host allowlist in the sending
+  function, the URL built from the allowlisted entry, redirects refused, a timeout
+  (`references/core-security.md` §6). A format, scheme or private-range check is not a fix; when no
+  fixed list can be named, report `NOT_FIXED` with the reason.
 - **Crypto.** The platform's vetted library; a password KDF (argon2, scrypt, bcrypt) for
   passwords; the secure random generator for tokens and ids.
-- **Dependencies you add or change.** Prefer what the manifest or standard library already has.
+- **Dependencies you add.** Prefer what the manifest or standard library already has.
   Never guess a package name. Your memory of the latest version is months old: for Python and npm
   give a lower bound and a major-version cap, not an exact pin, and let the package manager resolve;
   for Maven, Gradle and Go say the versions come from memory and need updating. List what you chose
-  in your final message. Read `dependency-hygiene.md` first.
+  in your final message. Read `dependency-hygiene.md` first. An upgrade that fixes a finding follows
+  that finding's fix instruction instead (the first fixed version, pinned).
+- **Fixing a finding keeps what the code does:** follow the `behavior_preserving` clause of
+  Reachable's security skill (`SKILL.full.md`) and of the remediation prompt.
 - **Keep what exists.** Never remove or weaken authentication, authorization, tenant isolation,
   validation, rate limits or audit logging as a side effect.
 

@@ -11,12 +11,18 @@ Load when writing Python. Pairs are `# risky` / `# preferred`.
 subprocess.run(f"convert {infile} {outfile}", shell=True)
 
 # preferred — argument array, no shell involved
-subprocess.run(["convert", infile, outfile], check=True, timeout=30)
+for arg in (infile, outfile):
+    if arg.startswith("-") or not SAFE_NAME.fullmatch(arg):
+        raise ValueError("refused argument")
+subprocess.run(["convert", infile, outfile], check=True, timeout=CONVERT_TIMEOUT)
 ```
 
-If a shell feature is genuinely required (pipes, globbing), pass a fixed command string with no
-interpolation, or use `shlex.quote()` on every interpolated value — argument arrays first, quoting
-only as a fallback. `os.system` takes a shell string by construction; prefer `subprocess`.
+A fixed program found the way the original code found it (a PATH lookup or a
+path from configuration, never a hard-coded absolute path), every input-derived argument checked against a strict pattern,
+any argument starting with `-` refused (argument injection), and a timeout from the project's
+configuration. If a shell feature seems required (pipes, globbing), do it in Python (`subprocess`
+pipes, `glob`): never hand an input-derived value to a shell, quoted or not. `os.system` takes a
+shell string by construction; use `subprocess`.
 
 ## SQL
 
@@ -83,7 +89,7 @@ narrower version of the same problem — constrain the name against a known set 
 - FastAPI: put the auth dependency on the route or router, not only in docs. Response models
   prevent accidental field leakage — declare them.
 - Flask: `send_file` / `send_from_directory` with user-influenced paths needs the containment check
-  above; `send_from_directory` already constrains, `send_file` does not.
+  above. Both work on the path string only, so a symlink inside the directory still escapes it.
 - Redirects: validate that a user-supplied `next` parameter is a relative path or a permitted host.
 - Debug mode and interactive tracebacks must be off outside development.
 
@@ -97,6 +103,7 @@ requests.get(user_url)                      # no timeout, follows redirects anyw
 requests.get(url, timeout=(3, 10), allow_redirects=False)
 ```
 
+`url` here is built from a fixed allowlisted host, never the input string (`core-security.md` §6).
 Never `verify=False`. If a private CA is needed, pass `verify="/path/to/ca.pem"`.
 
 ## Temporary files

@@ -1,11 +1,36 @@
 #!/usr/bin/env sh
 set -u
 event="${1:?usage: reachable-hook <event>}"
+# B7 C9 Hole 2 rule 4: a user-level entry names its writer as its last argument.
+origin=""
+case "${2:-}" in --origin=*) origin="${2#--origin=}"; set -- "$1" ;; esac
 reachable_home="${REACHABLE_HOME:-$HOME/.reachable}"
 # FIX-CAMPAIGN v2.25: this package's root, for hosts that set no CLAUDE_PLUGIN_ROOT (Cursor's user-level hooks.json,
 # the Grok CLI's hook file): `hook-check` names this launcher in the wait request (`reachctl._own_plugin_root`).
 REACHABLE_PLUGIN_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export REACHABLE_PLUGIN_ROOT
+reachable_plugin_installed() {
+    claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    registry="$claude_dir/plugins/installed_plugins.json"
+    if [ -e "$registry" ]; then
+        [ -r "$registry" ] || return 0
+        grep -qF -e '"reachable@reachable-local"' -e '"reachable@sthenos-security"' -e "\"$REACHABLE_PLUGIN_ROOT\"" "$registry" && return 0
+    fi
+    project="${CLAUDE_PROJECT_DIR:-$PWD}"
+    for f in "$claude_dir/settings.json" "$claude_dir/settings.local.json" "$project/.claude/settings.json" "$project/.claude/settings.local.json"; do
+        [ -e "$f" ] || continue
+        [ -r "$f" ] || return 0
+        tr '\n' ' ' < "$f" | grep -Eq '"enabledPlugins"[[:space:]]*:[[:space:]]*\{[^}]*"reachable@[^"]*"[[:space:]]*:[[:space:]]*true' && return 0
+    done
+    return 1
+}
+if [ "$origin" = "plugin" ] && ! reachable_plugin_installed; then
+    # B7 C9 rule 5: an entry the plugin wrote, and the plugin is gone: nothing printed (H1: no verdict is allow);
+    # Cursor blocks on silence, so it hears its allow.
+    payload="$(cat)"
+    case "$payload" in *'"cursor_version"'*) printf '%s\n' '{"permission":"allow"}' ;; esac
+    exit 0
+fi
 reachable_setup_replacing() {
   reachable_sr="$1/setup-running"
   if [ ! -d "$reachable_sr" ] || [ -f "$reachable_sr/exit" ]; then return 1; fi
@@ -85,11 +110,41 @@ elif [ -x "$reachable_home/venv/bin/reachctl" ]; then
 elif command -v reachctl >/dev/null 2>&1; then
     reachctl_bin="$(command -v reachctl)"
 fi
+reachable_set_up_mark="$REACHABLE_PLUGIN_ROOT/.reachable-set-up"
+reachable_state_dir() {
+    state="${TMPDIR:-/tmp}/reachable-$(id -u)"
+    [ -d "$state" ] || (umask 077; mkdir -m 700 "$state") 2>/dev/null
+    [ -d "$state" ] && [ ! -L "$state" ] && [ -O "$state" ] || return 1
+    printf '%s\n' "$state"
+}
+reachable_no_runtime_line() {
+    [ -e "$reachable_set_up_mark" ] || return 0
+    sid="$(printf '%s' "$1" | sed -nE 's/.*"session_id"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | tr -c 'A-Za-z0-9_\n-' '_')"
+    if state="$(reachable_state_dir)"; then
+        # `set -C`: creating the session file is the claim, so two events of one session say it once.
+        (set -C; : > "$state/session-${sid:-none}") 2>/dev/null || return 0
+    fi
+    printf '%s\n' 'Reachable isn'"'"'t installed on this computer any more, but its plugin is still in Claude Code. Type `reachable: setup` to install it again, or `reachable: uninstall` to remove the plugin.'
+}
+if [ -n "$reachctl_bin" ] && [ ! -e "$reachable_set_up_mark" ]; then
+    # B7 C10 T15: a working runtime marks this package as set up (one stat per event).
+    # A subshell: a failed redirection on `:` ends dash (POSIX special builtin), and the hook must stay silent.
+    if ! (: > "$reachable_set_up_mark") 2>/dev/null; then
+        # Recorded beside the once-per-session state, never in the package (it can't be written): `reachable: status`
+        # lists it under details. The hook's own behaviour stays today's silence.
+        if state="$(reachable_state_dir)"; then
+            (printf '%s\n' "$reachable_set_up_mark" > "$state/set-up-mark-not-written") 2>/dev/null
+        fi
+    fi
+fi
 if [ "$event" = "inject_directive" ]; then
     # v4 rule 32, unified §16i I2: the Gate 1 directive hook runs under this launcher, never registered on its own, so
     # the `reachctl vibe warm` it starts has the launcher among its parents. Not exec: this launcher stays its parent.
     # The script handles a runtime being replaced or missing itself; its stdin is the host's event.
     payload="$(cat)"
+    if [ -z "$reachctl_bin" ] && ! reachable_setup_replacing "$reachable_home"; then
+        reachable_no_runtime_line "$payload"
+    fi
     printf '%s\n' "$payload" | "$(cd "$(dirname "$0")/.." && pwd)/hooks/inject-directive.sh"
     rc=$?
     # FIX-CAMPAIGN-DATABASE-AND-WAKE §L.1: this is the host's SessionStart, so it also reports session_start (the
@@ -127,7 +182,7 @@ if [ "$event" = "pre_submit_prompt" ]; then
             exit 0
         fi
         if reachable_setup_replacing "$reachable_home"; then reachable_setup_tell_updating "$reachable_home" "$payload"; exit 0; fi
-        [ -n "$reachctl_bin" ] || exit 0
+        [ -n "$reachctl_bin" ] || { reachable_no_runtime_line "$payload"; exit 0; }
         printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
         exit $?
     fi
@@ -148,7 +203,7 @@ if [ "$event" = "pre_submit_prompt" ]; then
         exit 0
     fi
     if reachable_setup_replacing "$reachable_home"; then reachable_setup_tell_updating "$reachable_home" "$payload"; exit 0; fi
-    [ -n "$reachctl_bin" ] || exit 0
+    [ -n "$reachctl_bin" ] || { reachable_no_runtime_line "$payload"; exit 0; }
     printf '%s\n' "$payload" | "$reachctl_bin" hook-check --tool=claude-code --event="$event"
     exit $?
 fi

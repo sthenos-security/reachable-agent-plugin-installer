@@ -330,6 +330,13 @@ if [ -n "$reachctl_bin" ] && [ -z "${REACHABLE_REACHCTL_BIN:-}" ]; then
   fi
 fi
 if [ -z "$reachctl_bin" ]; then
+  reachable_package_root="$(cd "$(dirname "$0")/.." && pwd)"
+  if [ -e "$reachable_package_root/.reachable-set-up" ]; then
+    reachable_agent="$(sed -nE 's/^[[:space:]]*"agent":[[:space:]]*"([^"]*)".*/\1/p' "$reachable_package_root/reachable-plugin.json" 2>/dev/null | head -n 1)"
+    case "$reachable_agent" in codex) reachable_agent_name=Codex ;; claude_code) reachable_agent_name='Claude Code' ;; cursor) reachable_agent_name=Cursor ;; goose) reachable_agent_name=Goose ;; opencode) reachable_agent_name=OpenCode ;; devin) reachable_agent_name=Devin ;; kilo) reachable_agent_name='Kilo Code' ;; cline) reachable_agent_name=Cline ;; copilot) reachable_agent_name='GitHub Copilot' ;; *) reachable_agent_name="your coding agent" ;; esac
+    printf 'Reachable isn'"'"'t installed on this computer any more, but its plugin is still in %s. Type `reachable: setup` to install it again, or `reachable: uninstall` to remove the plugin.\n' "$reachable_agent_name"
+    exit 0
+  fi
   echo "Reachable isn't set up for $(basename "$workspace"). Say \`reachable: setup\`."
   exit 0
 fi

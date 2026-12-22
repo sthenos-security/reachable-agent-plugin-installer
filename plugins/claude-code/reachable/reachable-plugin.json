@@ -60,11 +60,11 @@
     },
     "publisher": "Sthenos Security, Inc.",
     "schema_version": 1,
-    "version": "1.0.0rc9"
+    "version": "1.0.0rc10"
   },
-  "content_hash": "95ef06c32be486e7394a8972ad0b33b49ae9b8f716558e9bdc6bc618ccdaefa0",
+  "content_hash": "3cf80d346f7ffc5fa5502b476fcb0553b6b5810c58dbf6e99bdd0f9bf9926d6b",
   "content_manifest": "reachable-skill-manifest.json",
   "package": "reachable-claude-code-adapter",
   "schema_version": 1,
-  "version": "1.0.0rc9"
+  "version": "1.0.0rc10"
 }

@@ -258,7 +258,17 @@ if [ -n "${CLAUDE_CODE_CHILD_SESSION:-}" ]; then
   echo "Your agent can't run Reachable's uninstall. Type \`reachable: uninstall\` yourself."
   exit 2
 fi
-workspace="${REACHABLE_WORKSPACE:-${CLAUDE_PROJECT_DIR:-$(pwd)}}"
+reachable_started_in="$(pwd 2>/dev/null)" || reachable_started_in=""
+if [ -z "$reachable_started_in" ] || [ ! -d "$reachable_started_in" ]; then
+  echo "The folder this command started in no longer exists; Reachable runs it from $HOME." >&2
+  cd "$HOME"
+  reachable_started_in=""
+fi
+workspace="${REACHABLE_WORKSPACE:-${CLAUDE_PROJECT_DIR:-$reachable_started_in}}"
+if [ -z "$workspace" ]; then
+  echo "Reachable can't tell which app this is: the folder this command started in no longer exists. Start your agent in the app's folder, then type it again." >&2
+  exit 1
+fi
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if [ -n "${REACHABLE_HOME:-}" ]; then
   if [ -z "${HOME:-}" ]; then

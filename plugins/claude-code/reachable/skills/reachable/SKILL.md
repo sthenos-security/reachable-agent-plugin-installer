@@ -2,7 +2,7 @@
 user-invocable: false
 name: reachable
 description: Use REACHABLE to set up, show status, open Settings, undo Reachable's fixes, or explain help for local vibe-coding security remediation from Claude Code. Also use when the Stop hook says Reachable is keeping this chat connected.
-version: 1.0.0rc9
+version: 1.0.0rc10
 ---
 
 If the user's whole message is a `reachable:` command, Reachable's prompt hook normally
@@ -185,4 +185,4 @@ When the user asks what MCP exposes, summarize these tools:
 Use the packaged command wrappers internally for execution, but keep user-facing
 responses centered on `reachable: ...` commands rather than shell paths.
 
-Version: 1.0.0rc9
+Version: 1.0.0rc10

@@ -327,9 +327,28 @@ if [ -n "$bootstrap_bin" ]; then
   if [ -n "$reachable_mismatch" ]; then
     echo "$reachable_mismatch"
   fi
+  # B7 C10 T15: the hook launcher recorded that it could not write a package's set-up mark; it has no details list, so
+  # status names it.
+  reachable_state="${TMPDIR:-/tmp}/reachable-$(id -u)"
+  reachable_mark_failed="$reachable_state/set-up-mark-not-written"
+  # Only this user's own state folder (mode 700, not a link): another user's file is never shown to the agent.
+  if [ -d "$reachable_state" ] && [ ! -L "$reachable_state" ] && [ -O "$reachable_state" ] \
+      && [ -f "$reachable_mark_failed" ] && [ ! -L "$reachable_mark_failed" ]; then
+    reachable_unwritten="$(head -n 1 "$reachable_mark_failed")"
+    if [ ! -e "$reachable_unwritten" ]; then
+      echo "  - not written: $reachable_unwritten (the folder can't be written), so if Reachable is removed from this computer the chat won't say so"
+    fi
+  fi
   exit "$reachable_code"
 fi
 # No fallback (b286 A11): the runtime's raw JSON status is not what this
 # command shows. Without the bootstrap Reachable isn't set up here (§16c U2).
+  reachable_package_root="$(cd "$(dirname "$0")/.." && pwd)"
+  if [ -e "$reachable_package_root/.reachable-set-up" ]; then
+    reachable_agent="$(sed -nE 's/^[[:space:]]*"agent":[[:space:]]*"([^"]*)".*/\1/p' "$reachable_package_root/reachable-plugin.json" 2>/dev/null | head -n 1)"
+    case "$reachable_agent" in codex) reachable_agent_name=Codex ;; claude_code) reachable_agent_name='Claude Code' ;; cursor) reachable_agent_name=Cursor ;; goose) reachable_agent_name=Goose ;; opencode) reachable_agent_name=OpenCode ;; devin) reachable_agent_name=Devin ;; kilo) reachable_agent_name='Kilo Code' ;; cline) reachable_agent_name=Cline ;; copilot) reachable_agent_name='GitHub Copilot' ;; *) reachable_agent_name="your coding agent" ;; esac
+    printf 'Reachable isn'"'"'t installed on this computer any more, but its plugin is still in %s. Type `reachable: setup` to install it again, or `reachable: uninstall` to remove the plugin.\n' "$reachable_agent_name"
+    exit 0
+  fi
   echo "Reachable isn't set up for $(basename "$workspace"). Say \`reachable: setup\`."
   exit 0

@@ -9,10 +9,16 @@ Load when writing Java, Kotlin, or other JVM code.
 Runtime.getRuntime().exec("sh -c \"convert " + name + " out.png\"");
 
 // preferred
-new ProcessBuilder("convert", name, "out.png").start();
+if (name.startsWith("-") || !SAFE_NAME.matcher(name).matches()) {
+    throw new IllegalArgumentException("refused argument");
+}
+Process p = new ProcessBuilder("convert", name, "out.png").start();
+if (!p.waitFor(convertTimeout.toMillis(), TimeUnit.MILLISECONDS)) p.destroyForcibly();
 ```
 
-`ProcessBuilder` with separate arguments does not involve a shell. Do not pass a single
+`ProcessBuilder` with separate arguments does not involve a shell. A fixed program found the way the original code found it (a PATH lookup or a path from
+configuration, never a hard-coded absolute path), every input-derived argument checked against a strict pattern, any argument starting with `-`
+refused (argument injection), and a timeout from the project's configuration. Do not pass a single
 space-joined string.
 
 ## SQL
@@ -43,15 +49,16 @@ new File(baseDir, userName);
 
 // preferred
 Path base = Paths.get(baseDir).toRealPath();
-Path target = base.resolve(userName).normalize();
+Path target = base.resolve(userName).toRealPath();
 if (!target.startsWith(base)) {
     throw new SecurityException("path escapes base");
 }
 ```
 
-`normalize()` resolves `..` lexically; `Path.startsWith` compares path elements, so it is safe here
-(unlike `String.startsWith`). Use `toRealPath()` on the base to resolve symlinks. Zip and tar
-extraction must validate every entry's resolved path before writing.
+`normalize()` works on the string only, so a symlink under the base still escapes; `toRealPath()`
+on both paths resolves links (for a file you are about to create, resolve its parent directory).
+`Path.startsWith` compares path elements (unlike `String.startsWith`). Zip and tar extraction must
+validate every entry's resolved path before writing.
 
 ## Deserialization
 
@@ -95,7 +102,8 @@ The same applies to `SAXParserFactory`, `XMLInputFactory` (`SUPPORT_DTD` false),
 ## Outbound requests
 
 Set connect and read timeouts explicitly on `HttpClient`, `RestTemplate`, or `WebClient` — several
-default to none. Control redirect following when the destination is input-influenced. Never install
+default to none. Refuse redirects when the destination is input-influenced, and build it from a fixed
+allowlisted host (`core-security.md` §6). Never install
 a trust-all `X509TrustManager` or a hostname verifier that returns true.
 
 ## Cryptography and randomness
