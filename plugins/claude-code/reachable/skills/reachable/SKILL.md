@@ -2,7 +2,7 @@
 user-invocable: false
 name: reachable
 description: Use REACHABLE to set up, show status, open Settings, undo Reachable's fixes, or explain help for local vibe-coding security remediation from Claude Code. Also use when the Stop hook says Reachable is keeping this chat connected.
-version: 1.0.0rc10
+version: 1.0.0rc16
 ---
 
 If the user's whole message is a `reachable:` command, Reachable's prompt hook normally
@@ -124,6 +124,8 @@ AGENT-CLI-BOUNDARY §5):
 - "remediate", "allow fixes": say "Type `reachable: fix`." Run nothing.
 - "stop", "turn Reachable off", "off": say "Type `reachable: off`." Run nothing.
 - "start", "turn Reachable on", "on": say "Type `reachable: fix` or `reachable: scan`." Run nothing.
+- "ask me before you upgrade Go", "keep my Python version", "don't change my Node version": say "Type
+  `reachable: upgrades ask`." "Upgrade it without asking": say "Type `reachable: upgrades auto`." Run nothing.
 - "add a key", "settings", "change tokens", "configure Reachable": `reachable: settings`.
 - "something's wrong", "something's broken", "report a problem": say "Type `reachable: status`." Run nothing.
 - "I have a question": answer from these rules; for this app's state say "Type `reachable: status`."
@@ -185,4 +187,4 @@ When the user asks what MCP exposes, summarize these tools:
 Use the packaged command wrappers internally for execution, but keep user-facing
 responses centered on `reachable: ...` commands rather than shell paths.
 
-Version: 1.0.0rc10
+Version: 1.0.0rc16

@@ -10,7 +10,7 @@ must work before Reachable is installed, so it uses the standard library only.
     with no colon ("reachablehelp", "reachable help") is refused with UNKNOWN_COMMAND (tracker C-8).
     A semicolon in place of the colon ("reachable;setup") is the same near miss: the suggestion names
     the command, and the message is not handed to the agent.
-    command := help | setup | status | findings | settings | uninstall | fix | scan | off | version | grab | release
+    command := help | setup | status | findings | settings | uninstall | fix | scan | off | version | grab | release | upgrades
 
 The whole message, trimmed, on one line. Anything else is not a command: exit NOT_A_COMMAND,
 print nothing, and the host hands the message to the agent unchanged. A command is run as an
@@ -131,7 +131,7 @@ _NEAR_PREFIX = re.compile(r"^/?([a-z]+)[ \t]*:[ \t]*([a-z]+)((?:[ \t].*)?)$", re
 _CLOSE = 0.75
 
 COMMANDS = ("help", "setup", "status", "findings", "settings", "uninstall", "fix", "scan", "off", "version",
-            "grab", "release")
+            "grab", "release", "upgrades")
 #: Amendment v5 A17: `remediate` is a hidden alias of `fix` (the Control panel's "Remediate now"); it is not listed.
 #: 2026-12-18 (Al's reviewer, Al informed): `switch`, grab's earlier name (N43), is removed; it is an unknown command.
 HIDDEN_ALIASES = {"remediate": "fix"}
@@ -163,6 +163,7 @@ USAGE = {
     "version": "reachable: version",
     "grab": "reachable: grab",
     "release": "reachable: release",
+    "upgrades": "reachable: upgrades [ask|auto]",
 }
 
 
@@ -333,6 +334,14 @@ def _setup(args: list[str]) -> Command:
     return Command("setup", "setup.sh", tuple(out))
 
 
+def _upgrades(args: list[str]) -> Command:
+    # REACHABLE-PLUGIN-NEXT-DESIGN §M2.1a (N110): alone it only says the setting; `ask` or `auto` changes it.
+    lowered = [a.lower() for a in args]
+    if lowered not in ([], ["ask"], ["auto"]):
+        raise _usage_error("upgrades")
+    return Command("upgrades", "upgrades.sh", tuple(lowered))
+
+
 def _uninstall(args: list[str]) -> Command:
     lowered = [a.lower() for a in args]
     everywhere = bool(lowered) and lowered[0] == "everywhere"
@@ -360,6 +369,7 @@ _COMMAND_BUILDERS = {
     "version": _no_args("version"),
     "setup": _setup,
     "uninstall": _uninstall,
+    "upgrades": _upgrades,
     "grab": lambda args: _answer("grab", args),
     "release": lambda args: _answer("release", args),
 }

@@ -159,7 +159,9 @@
       "hook_tell_files": [],
       "managed_block_files": [],
       "marked_skill_dirs": [],
-      "mcp_config_files": [],
+      "mcp_config_files": [
+        ".config/kilo/config.json"
+      ],
       "own_xdg_config_files": [
         "kilo/plugin/reachable.js"
       ],
@@ -265,6 +267,7 @@
     ".config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
     ".config/devin/mcp_config.json",
     ".config/goose/config.yaml",
+    ".config/kilo/config.json",
     ".config/opencode/opencode.json",
     ".copilot/mcp-config.json",
     ".cursor/mcp.json"

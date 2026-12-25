@@ -256,8 +256,8 @@ def holds_only_our_packages(entry: Path) -> bool:
 def marketplace_clone_dirs(agent: str, home: Path) -> Tuple[Path, ...]:
     """B7 C10: our marketplace registration's own files, a machine piece (kept until the plugin-owned last copy, removed
     then with the registration): Claude Code's marketplace checkouts under ~/.claude/plugins/marketplaces/ that hold
-    only our packages, and the package Codex's personal catalog (~/.agents/plugins/marketplace.json) points at. They run
-    nothing, so they never make the agent present."""
+    only our packages. They run nothing, so they never make the agent present. Codex's catalog entry and the package it
+    points at are Codex's own pieces: its uninstall removes both (D27 (1))."""
     if agent == "claude_code":
         root = home / ".claude" / "plugins" / "marketplaces"
         found = []
@@ -267,17 +267,12 @@ def marketplace_clone_dirs(agent: str, home: Path) -> Tuple[Path, ...]:
             if children and all(holds_only_our_packages(child) for child in children):
                 found.append(marketplace)
         return tuple(found)
-    if agent == "codex":
-        package = home / ".agents" / "plugins" / "plugins" / "reachable"
-        return (package,) if is_reachable_package_dir(package) else ()
     return ()
 
 
 #: B7 C10: our marketplace registration kept (not the last copy, or a terminal-owned last copy), named under details.
 CLAUDE_MARKETPLACE_KEPT = ("claude code marketplace {name} -- kept: it is where Reachable's plugin installs from and "
                            "runs nothing; remove it with `claude plugin marketplace remove {name}`")
-CODEX_CATALOG_KEPT = ("codex marketplace entry in {path} -- kept: it is where Reachable's plugin installs from and runs "
-                      "nothing; remove it by deleting the `reachable` entry from {path} and the folder {package}")
 
 
 def our_claude_marketplaces(*, home: Path, timeout: float) -> List[Tuple[str, Path]]:
@@ -406,10 +401,9 @@ def codex_marketplaces_with_ours(home: Path) -> List[str]:
     ]
 
 
-def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: EditText,
-                         keep_catalog: bool = False) -> List[str]:
-    """U3 step 3 for Codex. `keep_catalog` (B7 C10): our personal-catalog entry is a machine piece; an uninstall that
-    keeps the machine keeps it and names it."""
+def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: EditText) -> List[str]:
+    """U3 step 3 for Codex: its CLI removes the plugin, then our personal-catalog entry goes (the CLI finds the plugin
+    through that entry). The package the entry points at goes in the package-dir step."""
     step = "codex plugin"
     # The `personal` marketplace file is written by the plugin installer and
     # may list other people's plugins too: only entries pointing at ours count.
@@ -460,10 +454,7 @@ def remove_codex_plugins(*, home: Path, act: bool, timeout: float, edit_text: Ed
                         run_host_cli(step, [codex, "plugin", "remove", plugin["pluginId"]], timeout=timeout,
                                      cwd=home)
                     removed.append(f"codex plugin {plugin['pluginId']}")
-    if ours_listed and keep_catalog:
-        removed.append(CODEX_CATALOG_KEPT.format(path=marketplace_json,
-                                                 package=home / ".agents" / "plugins" / "plugins" / "reachable"))
-    elif ours_listed:
+    if ours_listed:
         if act:
             # Re-read under the file's lock and cut only our entries out of its own text: the file lists other
             # people's plugins, and every other byte stays as it was (backup first, mode kept).
@@ -971,7 +962,10 @@ def splice_out(text: str, ranges: List[Tuple[int, int]]) -> str:
 
 def host_path(home: Path, rel: str, *, env: Dict[str, str], host_homes: Dict[str, str]) -> Path:
     """`home/rel`, or under the host's own folder variable when it is set (FIX-CAMPAIGN v2.34 (4)): `.grok/...` under
-    `$GROK_HOME`, `.copilot/...` under `$COPILOT_HOME`, as the install writes them."""
+    `$GROK_HOME`, `.copilot/...` under `$COPILOT_HOME`, as the install writes them. Kilo alone of the hosts under
+    `.config` follows `$XDG_CONFIG_HOME` (`mcp_config.config_path_for_agent`)."""
+    if rel.startswith(".config/kilo/"):
+        host_homes = {".config": "XDG_CONFIG_HOME"}
     first, _, rest = rel.partition("/")
     base = (env.get(host_homes.get(first, ""), "") or "").strip()
     if base:
@@ -1788,11 +1782,12 @@ def prune_created_folders(folders: List[str], *, act: bool) -> List[str]:
     return removed
 
 
-def agent_of_file(layout: Dict[str, Any], home: Path, path: Path) -> Optional[str]:
+def agent_of_file(layout: Dict[str, Any], home: Path, path: Path, *, env: Dict[str, str]) -> Optional[str]:
     """The agent whose file `path` is, by the layout's per-agent files (install.db records no agent, only the file);
     None: no agent's, or shared by all."""
     owners = [agent for agent, spec in layout["agents"].items()
-              if path in [home / rel for key in ("hook_tell_files", "managed_block_files", "mcp_config_files")
+              if path in [host_path(home, rel, env=env, host_homes=layout.get("host_home_env", {}))
+                          for key in ("hook_tell_files", "managed_block_files", "mcp_config_files")
                           for rel in spec[key]]
               or any(path.as_posix().endswith("/" + rel) for rel in spec["workspace_files"])]
     if len(owners) > 1:
@@ -2890,7 +2885,7 @@ class NoRuntimeUninstall:
         return self.reachable_home / lock["home_dir"] / lock["name"]
 
     def _rel(self, key: str) -> Tuple[Path, ...]:
-        return tuple(self.home / rel for rel in self.layout[key])
+        return tuple(self._host_path(rel) for rel in self.layout[key])
 
     def _in_app_dirs(self, name_of: Callable[[str], str]) -> Tuple[Path, ...]:
         """`<app dir>/<file>` and, under REACH_VIBE_HOME, `<root>/{runtime,config}/<file>`."""
@@ -2994,7 +2989,7 @@ class NoRuntimeUninstall:
 
     def _owner(self, path: Path) -> Optional[str]:
         """The agent whose file `path` is, by the layout's per-agent files; None: shared by all."""
-        return agent_of_file(self.layout, self.home, path)
+        return agent_of_file(self.layout, self.home, path, env=self.env)
 
     def _block_entries(self, agent: str) -> List[Dict[str, str]]:
         own = set(self._agent(agent)["managed_block_files"])
@@ -3005,14 +3000,14 @@ class NoRuntimeUninstall:
         if files is None:
             files = self._old_entry_files()
         return tuple(p for p in files
-                     if p in [self.home / rel for rel in spec["mcp_config_files"]]
+                     if p in [self._host_path(rel) for rel in spec["mcp_config_files"]]
                      or any(p.as_posix().endswith("/" + rel) for rel in spec["workspace_files"]))
 
     def agent_steps(self, agent: str, *, with_host_cli: bool = True, keep_marketplaces: bool = True
                     ) -> List[Tuple[str, Step]]:
         """What Reachable installed for `agent` only (§16d D27 (1)). `with_host_cli=False` lists
-        from files alone (another agent's pieces: never asks that agent's CLI). `keep_marketplaces` (B7 C10): our
-        marketplace registration is a machine piece, kept and named unless this run removes the machine."""
+        from files alone (another agent's pieces: never asks that agent's CLI). `keep_marketplaces` (B7 C10): our Claude
+        Code marketplace registration is a machine piece, kept and named unless this run removes the machine."""
         spec, home = self._agent(agent), self.home
         parents = tuple(home / rel for rel in spec["plugin_parent_dirs"])
         link_roots = tuple(home / rel for rel in spec["skill_link_roots"])
@@ -3024,7 +3019,7 @@ class NoRuntimeUninstall:
             "claude_code": lambda act: remove_claude_code_plugins(home=home, act=act, timeout=self.timeout,
                                                                   keep_marketplaces=keep_marketplaces),
             "codex": lambda act: remove_codex_plugins(home=home, act=act, timeout=self.timeout,
-                                                      edit_text=self._edit_text, keep_catalog=keep_marketplaces),
+                                                      edit_text=self._edit_text),
         }
 
         def unregister(act: bool) -> List[str]:
@@ -3036,11 +3031,9 @@ class NoRuntimeUninstall:
             by_cli = () if act or not claude_here else tuple(
                 loc for _n, loc in our_claude_marketplaces(home=home, timeout=self.timeout))
             # B7 C10: the marketplace's own files go with the registration (the host CLI, or the machine step), never
-            # here: deleting them would leave the registration pointing at nothing. Codex's catalog package goes here
-            # when this agent's step removes its catalog entry.
-            clones = marketplace_clone_dirs(agent, home)
-            if agent == "claude_code" or keep_marketplaces or not with_host_cli:
-                by_cli = (*by_cli, *clones)
+            # here: deleting them would leave the registration pointing at nothing. Codex's catalog package goes here:
+            # this agent's unregister step removed its catalog entry.
+            by_cli = (*by_cli, *marketplace_clone_dirs(agent, home))
             return remove_package_dirs(home=home, parents=parents, link_roots=link_roots, act=act,
                                        removed_by_host_cli=by_cli)
 
